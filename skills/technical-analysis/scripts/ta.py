@@ -27,11 +27,14 @@ Examples
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 import math
+import statistics
 import sys
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as dtime
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -519,6 +522,263 @@ def resample(rows: list, rule: str = "W") -> list:
 
 
 # ---------------------------------------------------------------------------
+# Intraday: NSE cash session 09:15-15:30 IST. Bars are stamped by their START time (Kite,
+# Yahoo, TradingView exports), so the 10:00 five-minute bar is only known at 10:05. Every value
+# at bar i uses bars 0..i only; tests/test_ta_intraday.py checks this by truncation and mutation.
+# ---------------------------------------------------------------------------
+SESSION_OPEN, SESSION_CLOSE = dtime(9, 15), dtime(15, 30)
+_OPEN_M, _CLOSE_M = 9 * 60 + 15, 15 * 60 + 30
+SESSION_MINUTES = _CLOSE_M - _OPEN_M    # 375
+
+
+def _minute(d: datetime) -> int:
+    return d.hour * 60 + d.minute
+
+
+def sessions(rows: list) -> list:
+    """[(date, [row indexes])] in time order: one entry per IST calendar day."""
+    out: list = []
+    for i, r in enumerate(rows):
+        d = r["date"].date()
+        if not out or out[-1][0] != d:
+            out.append((d, []))
+        out[-1][1].append(i)
+    return out
+
+
+def bar_interval(rows: list) -> int | None:
+    """Most common gap in minutes between bars of the same day (ties: the smaller). None = daily."""
+    counts: dict = {}
+    for k in range(1, len(rows)):
+        a, b = rows[k - 1]["date"], rows[k]["date"]
+        if a.date() == b.date():
+            m = round((b - a).total_seconds() / 60)
+            if m > 0:
+                counts[m] = counts.get(m, 0) + 1
+    if not counts:
+        return None
+    return max(sorted(counts), key=lambda m: counts[m])
+
+
+def session_vwap(rows: list) -> list:
+    """VWAP that restarts every session: cumulative typical price (H+L+C)/3 x volume over volume.
+
+    A zero-volume bar keeps the last value; None until the session's first traded volume.
+    """
+    out: list = [None] * len(rows)
+    day, pv, vol, last = None, 0.0, 0.0, None
+    for i, r in enumerate(rows):
+        d = r["date"].date()
+        if d != day:
+            day, pv, vol, last = d, 0.0, 0.0, None
+        v = r["volume"]
+        if v > 0:
+            pv += (r["high"] + r["low"] + r["close"]) / 3 * v
+            vol += v
+            last = pv / vol
+        out[i] = last
+    return out
+
+
+def prev_day_levels(rows: list) -> tuple[list, list, list]:
+    """Previous session's high, low and last close on every bar (None on the first session).
+
+    The close is the last bar's close, not NSE's official close (the 15:00-15:30 VWAP).
+    """
+    n = len(rows)
+    pdh, pdl, pdc = [None] * n, [None] * n, [None] * n
+    prev = None
+    for _, idx in sessions(rows):
+        if prev:
+            for i in idx:
+                pdh[i], pdl[i], pdc[i] = prev
+        prev = (max(rows[i]["high"] for i in idx), min(rows[i]["low"] for i in idx), rows[idx[-1]]["close"])
+    return pdh, pdl, pdc
+
+
+def relative_volume(rows: list, days: int = 20, min_days: int = 10, short_frac: float = 0.5) -> tuple[list, list]:
+    """Time-of-day relative volume from EARLIER sessions only.
+
+    rvol[i]     volume from the session open to bar i, divided by the average volume from the open
+                to the same clock time over the last `days` sessions.
+    bar_rvol[i] bar i's volume divided by the average volume of the bar at the same clock time.
+    None until `min_days` earlier sessions qualify. A session with fewer than `short_frac` of the
+    median bar count of the sessions before it (half day, special session, data gap) is left out.
+    """
+    if days < 1 or not 1 <= min_days <= days:
+        raise ValueError("need days >= 1 and 1 <= min_days <= days")
+    n = len(rows)
+    rvol, bar_rvol = [None] * n, [None] * n
+    sess = sessions(rows)
+    prof = []          # per session: (clock minutes, cumulative volume, {minute: volume}, bar count)
+    for _, idx in sess:
+        mins, cum, by, tot = [], [], {}, 0.0
+        for i in idx:
+            m, v = _minute(rows[i]["date"]), rows[i]["volume"]
+            tot += v
+            mins.append(m)
+            cum.append(tot)
+            by[m] = v
+        prof.append((mins, cum, by, len(idx)))
+    for s, (_, idx) in enumerate(sess):
+        window = prof[max(0, s - 2 * days):s]
+        if len(window) < min_days:
+            continue
+        med = statistics.median(p[3] for p in window)
+        base = [p for p in window if p[3] >= short_frac * med][-days:]
+        if len(base) < min_days:
+            continue
+        today = 0.0
+        for i in idx:
+            m, v = _minute(rows[i]["date"]), rows[i]["volume"]
+            today += v
+            past = []
+            for mins, cum, _, _ in base:
+                k = bisect.bisect_right(mins, m) - 1
+                past.append(cum[k] if k >= 0 else 0.0)
+            avg = sum(past) / len(past)
+            rvol[i] = today / avg if avg > 0 else None
+            same = [p[2][m] for p in base if m in p[2]]
+            if len(same) >= min_days:
+                a = sum(same) / len(same)
+                bar_rvol[i] = v / a if a > 0 else None
+    return rvol, bar_rvol
+
+
+def resample_intraday(rows: list, minutes: int = 15, interval: int | None = None) -> list:
+    """Build N-minute bars from smaller ones, buckets anchored at 09:15 and stamped by start time.
+
+    Each bar carries `bars` (inputs used) and `partial` (fewer inputs than the bucket should hold,
+    e.g. the bar still forming). Never treat a partial bar as closed.
+    """
+    src = interval or bar_interval(rows)
+    if src is None:
+        raise ValueError("resample_intraday needs intraday bars")
+    if minutes <= 0 or minutes % src:
+        raise ValueError(f"{minutes}-minute bars cannot be built from {src}-minute bars")
+    out: list = []
+    for r in rows:
+        d, m = r["date"], _minute(r["date"])
+        start = _OPEN_M + ((m - _OPEN_M) // minutes) * minutes
+        stamp = datetime.combine(d.date(), dtime(start // 60, start % 60))
+        if out and out[-1]["date"] == stamp:
+            g = out[-1]
+            g["high"], g["low"] = max(g["high"], r["high"]), min(g["low"], r["low"])
+            g["close"] = r["close"]
+            g["volume"] += r["volume"]
+            g["bars"] += 1
+        else:
+            out.append({"date": stamp, "open": r["open"], "high": r["high"], "low": r["low"],
+                        "close": r["close"], "volume": r["volume"], "bars": 1})
+    for g in out:
+        start = _minute(g["date"])
+        span = min(minutes, _CLOSE_M - start) if _OPEN_M <= start < _CLOSE_M else minutes
+        g["partial"] = g["bars"] < max(1, span // src)
+    return out
+
+
+def compute_intraday(rows: list, rvol_days: int = 20, rvol_min_days: int = 10) -> dict:
+    """Intraday feature bundle, aligned to bars (None during warm-up).
+
+    EMA, RSI and ATR run continuously across sessions, as broker charts do, so overnight gaps
+    count in ATR. VWAP and RVOL restart each session.
+    """
+    o = [r["open"] for r in rows]
+    h = [r["high"] for r in rows]
+    l = [r["low"] for r in rows]
+    c = [r["close"] for r in rows]
+    vw = session_vwap(rows)
+    rv, brv = relative_volume(rows, rvol_days, rvol_min_days)
+    pdh, pdl, pdc = prev_day_levels(rows)
+    return {"date": [r["date"] for r in rows], "open": o, "high": h, "low": l, "close": c,
+            "volume": [r["volume"] for r in rows], "vwap": vw, "ema9": ema(c, 9), "ema20": ema(c, 20),
+            "rsi": rsi(c), "atr": atr(h, l, c), "rvol": rv, "bar_rvol": brv,
+            "pdh": pdh, "pdl": pdl, "pdc": pdc,
+            "above_vwap": [None if w is None else c[i] > w for i, w in enumerate(vw)]}
+
+
+def check_intraday(rows: list, now: datetime | None = None) -> dict:
+    """Data-quality and freshness report for intraday bars. `now` is naive IST (default: now)."""
+    if not rows:
+        raise ValueError("no bars")
+    iv = bar_interval(rows)
+    sess = sessions(rows)
+    issues: list = []
+
+    def add(kind: str, detail: str) -> None:
+        issues.append({"kind": kind, "detail": detail})
+
+    now = now or datetime.now(IST).replace(tzinfo=None)
+    order_ok = all(rows[k - 1]["date"] < rows[k]["date"] for k in range(1, len(rows)))
+    if not order_ok:
+        add("unsorted-or-duplicate", "Timestamps are not strictly increasing: sort and de-duplicate first.")
+    bad = [r for r in rows if r["low"] <= 0 or r["high"] < max(r["open"], r["close"], r["low"])
+           or r["low"] > min(r["open"], r["close"])]
+    if bad:
+        add("bad-ohlc", f"{len(bad)} bar(s) with impossible OHLC, first at {bad[0]['date']:%Y-%m-%d %H:%M}.")
+    zero = [r for r in rows if r["volume"] <= 0]
+    if zero:
+        add("zero-volume", f"{len(zero)} bar(s) with no volume (halt, illiquid stock or bad feed), "
+            f"first at {zero[0]['date']:%Y-%m-%d %H:%M}.")
+    expected = None
+    if iv is None:
+        add("not-intraday", "Every bar is on a different day: this looks like daily data.")
+    else:
+        expected = SESSION_MINUTES // iv
+        outside = [r for r in rows if not _OPEN_M <= _minute(r["date"]) < _CLOSE_M]
+        if outside:
+            add("outside-session", f"{len(outside)} bar(s) start outside 09:15-15:30, first at "
+                f"{outside[0]['date']:%Y-%m-%d %H:%M} (pre-open, Muhurat or a wrong time zone).")
+        late = any(_minute(r["date"]) == _CLOSE_M for r in rows)
+        early = any(_minute(r["date"]) == _OPEN_M for r in rows)
+        if late and not early:
+            add("end-stamped", "Bars appear at 15:30 but never at 09:15: they look stamped by END time. "
+                f"Shift them back {iv} minutes, or every signal will act a bar early.")
+        off = [r for r in rows if (_minute(r["date"]) - _OPEN_M) % iv]
+        if off:
+            add("off-grid", f"{len(off)} bar(s) not on the {iv}-minute grid from 09:15, first at "
+                f"{off[0]['date']:%Y-%m-%d %H:%M}.")
+        gaps, short = [], []
+        for d, idx in sess:
+            inside = [i for i in idx if _OPEN_M <= _minute(rows[i]["date"]) < _CLOSE_M]
+            want = expected
+            if d == now.date() and now.time() < SESSION_CLOSE:
+                want = max(0, min(expected, (_minute(now) - _OPEN_M) // iv))
+            missing = want - len(inside)
+            if missing > 0:
+                gaps.append((d, missing))
+            if len(inside) < 0.5 * expected and not (d == now.date() and now.time() < SESSION_CLOSE):
+                short.append(d)
+        if gaps:
+            eg = ", ".join(f"{d} ({m})" for d, m in gaps[:3])
+            add("missing-bars", f"{sum(m for _, m in gaps)} bar(s) missing across {len(gaps)} session(s), "
+                f"e.g. {eg}. RVOL and VWAP are less reliable on those days.")
+        if short:
+            add("short-session", f"{len(short)} session(s) under half length, e.g. {short[0]}: half day, "
+                "special session or data gap. RVOL leaves them out of its averages.")
+
+    last = rows[-1]["date"]
+    known = last + timedelta(minutes=iv or 0)
+    market_open = now.weekday() < 5 and SESSION_OPEN <= now.time() < SESSION_CLOSE
+    age = (now - known).total_seconds() / 60
+    if iv is not None:
+        if known > now:
+            add("forming-bar", f"The last bar ({last:%H:%M}) closes at {known:%H:%M}, after now ({now:%H:%M}): "
+                "it is still forming. Drop it before computing signals.")
+        elif market_open and age > 2 * iv:
+            add("stale", f"Market is open but the latest bar closed {age:.0f} min ago ({known:%Y-%m-%d %H:%M}). "
+                "Refresh before acting.")
+    return {
+        "status": "OK" if not issues else "CHECK", "bars": len(rows), "sessions": len(sess),
+        "first": rows[0]["date"], "last": last, "interval_min": iv, "bars_per_session": expected,
+        "last_bar_closes": known, "now": now, "minutes_since_last_close": round(age, 1),
+        "market_open_now": market_open, "issues": issues,
+        "convention": (f"Bars are read as stamped by START time: the {last:%H:%M} bar is complete at {known:%H:%M}."
+                       if iv else "Daily bars."),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Interpretation
 # ---------------------------------------------------------------------------
 def _last(x):
@@ -795,7 +1055,7 @@ def print_mtf(views: list, conf_long: dict, conf_short: dict) -> None:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Technical analysis for NSE/BSE")
     p.add_argument("cmd", nargs="?", default="summary",
-                   choices=["summary", "levels", "divergence", "fib", "mtf", "indicators", "fetch"])
+                   choices=["summary", "levels", "divergence", "fib", "mtf", "indicators", "fetch", "intraday"])
     p.add_argument("--csv")
     p.add_argument("--candles")
     p.add_argument("--symbol")
@@ -809,8 +1069,16 @@ def main(argv=None) -> int:
     p.add_argument("--pivot", type=float, help="point C for trend-based extensions")
     p.add_argument("--trend", choices=["up", "down"], default="up")
     p.add_argument("--out")
+    p.add_argument("--rvol-days", type=int, default=20, help="intraday: sessions in the RVOL average")
+    p.add_argument("--rvol-min-days", type=int, default=10, help="intraday: sessions needed before RVOL shows")
+    p.add_argument("--resample", type=int, help="intraday: build N-minute bars first, e.g. 15")
+    p.add_argument("--now", help="intraday: 'YYYY-MM-DD HH:MM' IST for the freshness check (default: now)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
+    if a.cmd == "intraday" and a.symbol and not (a.csv or a.candles) and a.interval == "1d":
+        a.interval = "5m"
+        if a.period == "2y":
+            a.period = "60d"            # Yahoo keeps about 60 days of 5-minute bars
 
     if a.cmd == "fib" and a.high is not None and a.low is not None:
         res = fib_levels(a.high, a.low, a.trend, a.pivot)
@@ -836,6 +1104,9 @@ def main(argv=None) -> int:
                             round(r["low"], 2), round(r["close"], 2), int(r["volume"])])
         print(f"wrote {len(rows)} bars to {out} (last {rows[-1]['date']:%Y-%m-%d})")
         return 0
+
+    if a.cmd == "intraday":
+        return _run_intraday(rows, name, a)
 
     if len(rows) < 30:
         print(f"only {len(rows)} bars — need at least 30 (200+ for SMA200)", file=sys.stderr)
@@ -897,6 +1168,53 @@ def main(argv=None) -> int:
                 print(f"{ind['date'][i]:%Y-%m-%d}  " + " ".join(f"{fnum(ind[k][i]):>10}" for k in keys))
         return 0
     return 1
+
+
+INTRADAY_KEYS = ["close", "vwap", "ema9", "ema20", "rsi", "atr", "rvol", "bar_rvol", "pdh", "pdl"]
+
+
+def _run_intraday(rows: list, name: str, a) -> int:
+    try:
+        now = parse_ts(a.now) if a.now else None
+        check = check_intraday(rows, now)
+        iv, dropped = check["interval_min"], None
+        if iv and rows[-1]["date"] + timedelta(minutes=iv) > check["now"]:
+            dropped, rows = rows[-1]["date"], rows[:-1]          # never compute on a bar still forming
+            if not rows:
+                raise ValueError("the only bar is still forming")
+        check["dropped_forming_bar"] = dropped
+        bars = resample_intraday(rows, a.resample) if a.resample else rows
+        ind = compute_intraday(bars, a.rvol_days, a.rvol_min_days)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    lo = max(0, len(bars) - a.rows)
+    table = [{"date": ind["date"][i], "partial": bars[i].get("partial", False),
+              "above_vwap": ind["above_vwap"][i], **{k: ind[k][i] for k in INTRADAY_KEYS}}
+             for i in range(lo, len(bars))]
+    if a.json:
+        print(json.dumps({"name": name, "check": check, "resample": a.resample, "bars": table},
+                         indent=2, default=str))
+        return 0
+    iv = f"{check['interval_min']}-minute" if check["interval_min"] else "daily"
+    print(f"\n{name}: {check['bars']} {iv} bars, {check['sessions']} sessions, "
+          f"{check['first']:%Y-%m-%d} to {check['last']:%Y-%m-%d %H:%M}  [data {check['status']}]")
+    print(f"  {check['convention']} Now {check['now']:%Y-%m-%d %H:%M} IST "
+          f"({'market open' if check['market_open_now'] else 'market closed'}).")
+    for it in check["issues"]:
+        print(f"  ⚠ {it['kind']}: {it['detail']}")
+    if check["dropped_forming_bar"]:
+        print(f"  Left out the forming {check['dropped_forming_bar']:%H:%M} bar: values below use closed bars only.")
+    if a.resample:
+        print(f"  Resampled to {a.resample}-minute bars; * = partial (still forming or missing inputs).")
+    print("\n" + "time              " + " ".join(f"{k:>9}" for k in INTRADAY_KEYS) + "  vs VWAP")
+    for t in table:
+        side = "" if t["above_vwap"] is None else ("above" if t["above_vwap"] else "below")
+        print(f"{t['date']:%Y-%m-%d %H:%M}{'*' if t['partial'] else ' '} "
+              + " ".join(f"{fnum(t[k]):>9}" for k in INTRADAY_KEYS) + f"  {side}")
+    print("RVOL = volume so far today vs the same time on earlier sessions (1.0 = normal). "
+          "Indicators only: no buy/sell signal.")
+    return 0
 
 
 def _print_fib(res: dict, as_json: bool, price: float | None = None) -> None:

@@ -11,6 +11,11 @@ Opt-in personal rules for a small intraday account. Defaults are unchanged.
   flags charges above `--cost-warn-pct` (20%) of the per-share risk. The `--cost-pct` help now says
   that small intraday orders cost about 0.11% round trip, not 0.05%.
 - `docs/intraday-pilot.md`: a ₹25,000 NSE intraday pilot preset with the commands for each rule.
+- `technical-analysis`: intraday indicators in `ta.py`: session VWAP, time-of-day relative volume
+  (cumulative and per bar, earlier sessions only), previous-day high/low/close, 5- to 15-minute
+  resampling with a partial-bar flag, and an `intraday` command with a data-quality and freshness
+  check (missing, end-stamped, forming and stale bars). The command leaves out a forming last bar.
+  Tests prove no look-ahead by truncation and by mutating future bars.
 
 ## 1.3.0 — 2026-11-13
 

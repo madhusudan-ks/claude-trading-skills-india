@@ -66,8 +66,21 @@ win rate rises from 33% to about 42%, and the gate blocks the trade. Charges are
 position per round trip, so the tighter the stop, the bigger their share of the risk. With a 1%
 stop they take about 10%.
 
+## Intraday indicators
+
+Session VWAP, EMA 9 and 20, relative volume and previous-day levels for 5-minute bars, after a data
+check (missing, forming or stale bars):
+
+```bash
+python3 skills/technical-analysis/scripts/ta.py intraday --csv infy-5m.csv
+python3 skills/technical-analysis/scripts/ta.py intraday --csv infy-5m.csv --resample 15
+```
+
+Data source for history and live bars: Kite Connect (₹500/month). After subscribing, check how far
+back 5-minute history goes (want at least 2 years), the per-request limits, and whether the terms
+allow storing the data.
+
 ## Not covered yet
 
-The intraday scanner, session VWAP and relative volume, the VWAP breakout-retest rules and an
-intraday backtest are later stages. NSE's 2027 holiday list is added once the official circular is
-published.
+The intraday scanner, the VWAP breakout-retest rules and an intraday backtest are later stages.
+NSE's 2027 holiday list is added once the official circular is published.
