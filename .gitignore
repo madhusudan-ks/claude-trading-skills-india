@@ -16,3 +16,7 @@ venv/
 # Local launch notes (never pushed)
 LAUNCH_KIT.md
 launch/
+
+# Kite Connect tokens and downloaded market data (kept outside the repo by default)
+.kite/
+access_token

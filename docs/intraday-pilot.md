@@ -76,9 +76,9 @@ python3 skills/technical-analysis/scripts/ta.py intraday --csv infy-5m.csv
 python3 skills/technical-analysis/scripts/ta.py intraday --csv infy-5m.csv --resample 15
 ```
 
-Data source for history and live bars: Kite Connect (₹500/month). After subscribing, check how far
-back 5-minute history goes (want at least 2 years), the per-request limits, and whether the terms
-allow storing the data.
+Data source for history and live bars: Kite Connect (₹500/month), through the read-only
+`kite_data.py` adapter. Setup, environment variables and the history-depth check are in
+[kite-setup.md](kite-setup.md).
 
 ## Not covered yet
 

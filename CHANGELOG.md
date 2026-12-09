@@ -16,6 +16,10 @@ Opt-in personal rules for a small intraday account. Defaults are unchanged.
   resampling with a partial-bar flag, and an `intraday` command with a data-quality and freshness
   check (missing, end-stamped, forming and stale bars). The command leaves out a forming last bar.
   Tests prove no look-ahead by truncation and by mutating future bars.
+- `broker-integration`: `kite_data.py`, a read-only Kite Connect data adapter (login, instruments,
+  chunked and throttled historical candles, a history-depth check). Secrets come only from
+  environment variables; the token file and data folder are refused inside the repository; there
+  are no order endpoints, and a test enforces that. Setup in `docs/kite-setup.md`.
 
 ## 1.3.0 — 2026-11-13
 

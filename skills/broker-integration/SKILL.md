@@ -105,6 +105,28 @@ month-code plus day format for weeklies.
   self-hosted API setups (Kite Connect, Upstox API, SmartAPI, Dhan API), register the static IP first.
 - In practice, MCP order tools are for **manual, confirmed, one-at-a-time orders**, not automation.
 
+## Kite Connect data adapter (read-only, no MCP)
+
+`scripts/kite_data.py` downloads Kite candles straight from the Kite Connect API for
+`technical-analysis` and backtests. It needs the paid Connect plan. It **has no order endpoints**:
+only login, profile, instruments and historical candles.
+
+```bash
+python3 scripts/kite_data.py login-url                     # then log in in the browser
+python3 scripts/kite_data.py session --request-token XXXX  # saves today's token (expires daily)
+python3 scripts/kite_data.py status                        # secrets set? token valid?
+python3 scripts/kite_data.py depth INFY                    # history depth, request limit, data check
+python3 scripts/kite_data.py history INFY --interval 5minute --from 2024-01-01
+```
+
+Secrets come only from environment variables: `KITE_API_KEY`, `KITE_API_SECRET` (for `session`), and
+optionally `KITE_ACCESS_TOKEN`. The token file (`KITE_TOKEN_FILE`) and the data folder
+(`KITE_DATA_DIR`) default to `~/.kite/` and are refused inside the repository. Never ask the user to
+paste a key, secret or token into the chat. Setup steps are in `docs/kite-setup.md` at the repo root.
+
+Candles that have not closed are left out. History is fetched in chunks below Kite's per-request
+limit, at about 3 requests a second.
+
 ## Fallbacks when no broker is connected
 
 - `ta.py --symbol X` uses yfinance (`pip install yfinance`). It is fine for end-of-day analysis;
