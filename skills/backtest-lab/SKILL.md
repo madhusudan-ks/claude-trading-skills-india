@@ -7,6 +7,7 @@ description: |
   futures-only shorts and an optional STCG/LTCG estimate. Six built-in strategies; CAGR vs
   buy-and-hold, drawdown, Sharpe/Sortino, profit factor, expectancy in ₹ and R; parameter sweeps
   with a plateau-or-spike read, walk-forward and Monte Carlo. backtest.py, stdlib only, offline.
+  intraday.py: long-only 5-minute NSE backtests with the intraday pilot rules.
 
   Use when the user asks: "backtest this strategy", "would a 20/50 crossover have worked on X",
   "is this edge real or curve-fit", "optimise my parameters", "walk-forward test", "Monte Carlo my
@@ -120,6 +121,53 @@ rules are added to the script as reviewed code.
 8. **Execution**: thin names lock at circuits and slip more (`--circuit-band`, higher slippage). Stop
    orders are DAY-only on exchanges, so a real system needs GTTs (see `breakout-planner`).
 
+## Intraday backtest (5-minute NSE bars, long only)
+
+`scripts/intraday.py` tests a long-only intraday strategy on a watchlist of 5-minute CSVs, such as
+the files `../broker-integration/scripts/kite_data.py history` writes (`INFY-5minute.csv`). The defaults
+are the ₹25,000 pilot rules (see `docs/intraday-pilot.md` in the repository).
+
+```bash
+python3 scripts/intraday.py strategies
+python3 scripts/intraday.py run --dir ~/.kite/data --strategy random --trades-csv t.csv
+python3 scripts/intraday.py run --dir ~/.kite/data --strategy orb --params target_r=3 --split 60/20/20
+python3 scripts/intraday.py run --csv INFY-5minute.csv TCS-5minute.csv --strategy orb --slippage-bps 10
+```
+
+- **Decisions and fills.** Bars are stamped by start time. A strategy decides on a bar's close and
+  only sees that bar and earlier ones (asking for a later one raises an error). Market orders fill
+  at the next open. A buy-stop works for the next bar only: it fills at its level, or at the open
+  if the bar opens above it.
+- **Exits.** Stop and target rest in the market. A gap through the stop fills at the open. If one
+  bar touches both, the stop fills first, including on the entry bar. Nothing fills on a zero-volume
+  bar.
+- **Session rules.** There are no signals or fills before 09:30 or from 14:45. Positions exit at
+  the open of the 15:15 bar, or at the last close if a session's data ends early, so nothing is held
+  overnight.
+- **Pilot rules, across the whole watchlist.**
+  - ₹100 risk per trade, costs included, with exposure capped at ₹25,000.
+  - At least 2:1 reward:risk after costs.
+  - At most 2 trades a day and 1 position.
+  - Loss limits of ₹200 a day, ₹600 a week (Mon–Sun) and ₹1,500 a calendar month. A trade is
+    skipped if a full stop-out could breach one, the same rule as the `trading-discipline` breaker.
+  - When several stocks signal on the same bar, the strategy's score decides which is taken.
+- **Costs.** Exact Zerodha intraday charges (`--broker` to change), plus 5 bps slippage per fill.
+- **Report.**
+  - Win rate, expectancy in ₹ and R after costs, profit factor, ₹ and % drawdown, and the worst
+    day, week and month.
+  - Charges as a share of gross profit.
+  - Results by entry time, symbol and month, and in-sample / validation / out-of-sample periods in
+    date order (`--split`).
+  - A shuffle Monte Carlo of the drawdown, the skipped signals with their reasons, and four research
+    gates (30+ trades, positive expectancy, profit factor above 1.3, drawdown within the monthly
+    limit).
+- **Trades CSV.** `--trades-csv` uses the journal's columns, so `trading-discipline` can review it.
+- **Strategies.** `orb` (opening-range breakout) and `random` are reference strategies for checking
+  the engine, not trading candidates. A real setup has to beat `random` after costs.
+- **Tight stops and costs.** A 1-ATR stop on 5-minute bars is usually too tight to clear 2:1 after
+  costs. Charges take too large a share of the risk.
+- **Watchlist bias.** A watchlist picked today has survivorship bias.
+
 ## Workflow with other skills
 
 1. `market-regime` (../market-regime/scripts/regime.py): test whether a NIFTY trend filter
@@ -133,8 +181,9 @@ rules are added to the script as reviewed code.
 5. `breakout-planner`: 52w-high and donchian-breakout are rough stand-ins for its Stage-2 entries.
    They tell you whether breakout buying pays on a stock at all, not whether a given VCP will work.
 
-Limits: one symbol and one position at a time (no portfolio rotation), daily or weekly bars, no
-options, no tick rounding.
+Limits of `backtest.py`: one symbol and one position at a time (no portfolio rotation), daily or
+weekly bars, no options, no tick rounding. `intraday.py`: long-only cash equities, no tick rounding,
+no partial exits, and no parameter sweeps yet.
 
 ## Output
 

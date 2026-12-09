@@ -20,6 +20,18 @@ Opt-in personal rules for a small intraday account. Defaults are unchanged.
   chunked and throttled historical candles, a history-depth check). Secrets come only from
   environment variables; the token file and data folder are refused inside the repository; there
   are no order endpoints, and a test enforces that. Setup in `docs/kite-setup.md`.
+- `backtest-lab`: `intraday.py`, a long-only intraday backtest on 5-minute bars across a watchlist.
+  - Fills at the next open or through a buy-stop level; stop first when one bar touches both; no
+    fill on zero-volume bars; flat at the 15:15 bar's open; exact Zerodha intraday charges plus
+    slippage.
+  - The pilot rules apply across all symbols: ₹ risk with costs, the minimum reward:risk after
+    costs, trades per day, open positions, and day, week and month loss limits.
+  - The report gives research gates, results by entry time, symbol and month, in-sample /
+    validation / out-of-sample periods, a Monte Carlo and the skipped signals. The trades CSV uses
+    the journal's columns.
+  - Strategies see a guarded view that refuses later bars. Tests check that scrambling later bars
+    leaves earlier trades unchanged.
+  - `orb` and `random` are reference strategies only. `backtest.py` is unchanged.
 
 ## 1.3.0 — 2026-11-13
 

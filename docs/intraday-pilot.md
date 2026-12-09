@@ -80,7 +80,20 @@ Data source for history and live bars: Kite Connect (₹500/month), through the 
 `kite_data.py` adapter. Setup, environment variables and the history-depth check are in
 [kite-setup.md](kite-setup.md).
 
+## Backtest
+
+The pilot rules are the defaults of the intraday backtest, so a plain run tests them:
+
+```bash
+python3 skills/backtest-lab/scripts/intraday.py run --dir ~/.kite/data --strategy random     --trades-csv bt-random.csv
+python3 skills/trading-discipline/scripts/discipline.py review bt-random.csv
+```
+
+`random` is the baseline: random entries under the same risk rules and costs. A setup has no edge
+unless it beats it after costs, in every time period of `--split 60/20/20`, not just in-sample.
+Passing the research gates is a reason to start paper trading, not to trade with real money.
+
 ## Not covered yet
 
-The intraday scanner, the VWAP breakout-retest rules and an intraday backtest are later stages.
+The intraday scanner and the VWAP breakout-retest rules are later stages.
 NSE's 2027 holiday list is added once the official circular is published.
