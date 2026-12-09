@@ -88,6 +88,22 @@ yes/no flags are skipped, except where noted.
 `--segment` is equity, intraday, futures, options-buy or options-sell. `--qty` is the total quantity
 (lots × lot size). Add `--charges` (₹) from `trading-costs` to include costs in the risk.
 
+### Personal rules (opt-in)
+
+Each flag is off unless given, so the checklist above is unchanged by default.
+
+| Flag | BLOCK when | Notes |
+|---|---|---|
+| `--min-rr 2` | R:R below the minimum | Replaces the 1 / 1.5 bands for the target check |
+| `--rr-after-costs` | (with the target check) | R:R = (reward × qty − charges) / (risk × qty + charges). WARN if `--qty` or `--charges` is missing |
+| `--risk-amt-limit 100` | Risk + charges above ₹ cap | Fixed rupee cap per trade, alongside the % limit; suggests the qty that fits |
+| `--no-entries-before 09:30` | Order time earlier | Lets the opening volatility settle |
+| `--no-entries-after 14:45` | Order time at or later | Intraday default stays 15:00. Also applies to other segments when given. WARN if `--time` is unknown |
+| `--max-trades-per-day 2` | Journal shows that many trades entered today | Counts open and closed rows by entry `date`. Needs `--journal` (else WARN) |
+| `--max-open-positions 1` | Journal shows that many open rows | Open = blank exit and blank pnl. Needs `--journal` (else WARN) |
+
+A worked preset for a ₹25,000 intraday pilot is in `docs/intraday-pilot.md` at the repo root.
+
 ## How other skills use the gate
 
 - **`india-market-analyst`**: when a trade idea reaches a concrete entry/stop/target, run the gate

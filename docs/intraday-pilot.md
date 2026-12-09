@@ -1,0 +1,73 @@
+# Intraday pilot preset (₹25,000, NSE cash, long-only, manual orders)
+
+These commands turn one set of pilot rules into flags for the existing calculators. They are
+**experimental starting limits, not validated values**. Reassess them after backtesting and at
+least 20 paper-trading sessions. Nothing here places an order.
+
+## The rules and where each is enforced
+
+| Rule | Value | Enforced by |
+|---|---|---|
+| Capital | ₹25,000 | `--capital 25000` everywhere |
+| Planned risk per trade, charges included | ₹100 (0.4%) | `risk.py size --risk-amt 100`, gate `--risk-amt-limit 100 --risk-pct-limit 0.4` |
+| Daily / weekly / monthly loss limit | ₹200 / ₹600 / ₹1,500 | `--daily-pct 0.8 --weekly-pct 2.4 --monthly-pct 6` |
+| Max trades per day | 2 | gate `--max-trades-per-day 2 --journal …` |
+| Max open positions | 1 | gate `--max-open-positions 1 --journal …` |
+| Minimum reward:risk | 1:2 after costs | gate `--min-rr 2 --rr-after-costs --charges …` |
+| Entry window | 09:30 to before 14:45 IST | gate `--no-entries-before 09:30 --no-entries-after 14:45` |
+| Max exposure | ₹25,000 | `risk.py size --max-alloc-pct 100` (no leverage) |
+| Flat by | 15:15 IST, closed manually | Not automated. Do not rely on broker auto square-off |
+
+Exchange and broker timings change: confirm MIS square-off time and charges with Zerodha.
+
+## Per-trade routine
+
+```bash
+# 1. Exact charges for the planned round trip (target leg shown)
+python3 skills/trading-costs/scripts/charges.py --segment intraday --broker zerodha \
+    --buy 500 --sell 512 --qty 18
+
+# 2. Can I trade now? (GREEN / AMBER / RED and allowed risk)
+python3 skills/trading-discipline/scripts/discipline.py breaker journal.csv --capital 25000 \
+    --risk-pct 0.4 --daily-pct 0.8 --weekly-pct 2.4 --monthly-pct 6
+
+# 3. Size it: fixed ₹100 risk, costs included
+python3 skills/position-sizing/scripts/risk.py size --capital 25000 --risk-amt 100 \
+    --entry 500 --stop 495 --max-alloc-pct 100 --cost-pct 0.11
+
+# 4. Gate it with every pilot rule (BLOCK = no order ticket)
+python3 skills/trading-discipline/scripts/discipline.py gate --capital 25000 --segment intraday \
+    --entry 500 --stop 495 --target 512 --qty 18 --charges 10 --plan-written yes \
+    --journal journal.csv --risk-pct-limit 0.4 --daily-pct 0.8 --weekly-pct 2.4 --monthly-pct 6 \
+    --min-rr 2 --rr-after-costs --risk-amt-limit 100 \
+    --no-entries-before 09:30 --no-entries-after 14:45 \
+    --max-trades-per-day 2 --max-open-positions 1
+```
+
+Pass `--charges` the larger of the stop-leg and target-leg totals from step 1. Add `--regime`,
+`--asm-gsm`, `--event` and `--circuit-locked` whenever you know them: the gate skips what it is not
+told.
+
+## Journal
+
+One row per trade in `journal.csv`. An open trade has a blank `exit` and a blank `pnl`:
+
+```csv
+date,time,symbol,side,entry,exit,stop,qty,charges,segment,setup,mistake,notes
+2026-12-09,10:20,INFY,long,1500,1497,1498,40,25,intraday,vwap-retest,,
+2026-12-09,11:05,TCS,long,3200,,3195,15,,intraday,vwap-retest,,still open
+```
+
+## Why the costs matter at this size
+
+A trade at full ₹25,000 exposure with a ₹2 stop (0.4%) and a ₹4 target (1:2) costs about ₹27 on
+Zerodha. That makes the outcomes +₹173 or −₹127, so the real reward:risk is 1.36:1. The breakeven
+win rate rises from 33% to about 42%, and the gate blocks the trade. Charges are about 0.11% of the
+position per round trip, so the tighter the stop, the bigger their share of the risk. With a 1%
+stop they take about 10%.
+
+## Not covered yet
+
+The intraday scanner, session VWAP and relative volume, the VWAP breakout-retest rules and an
+intraday backtest are later stages. NSE's 2027 holiday list is added once the official circular is
+published.

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (nse-intraday branch)
+
+Opt-in personal rules for a small intraday account. Defaults are unchanged.
+
+- `trading-discipline` gate: `--min-rr`, `--rr-after-costs`, `--risk-amt-limit`,
+  `--no-entries-before`, `--no-entries-after`, `--max-trades-per-day` and `--max-open-positions`.
+  The last two count journal rows, so they need `--journal`.
+- `position-sizing` size: `--risk-amt` sizes to a fixed rupee risk instead of `--risk-pct`, and a note
+  flags charges above `--cost-warn-pct` (20%) of the per-share risk. The `--cost-pct` help now says
+  that small intraday orders cost about 0.11% round trip, not 0.05%.
+- `docs/intraday-pilot.md`: a ₹25,000 NSE intraday pilot preset with the commands for each rule.
+
 ## 1.3.0 — 2026-11-13
 
 Six new skills, each with a standard-library calculator and tests (35 skills, 560 tests).

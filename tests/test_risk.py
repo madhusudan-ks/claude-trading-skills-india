@@ -32,6 +32,39 @@ class TestRisk(unittest.TestCase):
         lev = rk.position_size(1000000, 2, 500, 480, leverage=4, max_alloc_pct=100)
         self.assertAlmostEqual(lev["risk_pct_of_capital"], base["risk_pct_of_capital"] / 4, places=1)
 
+    def test_fixed_rupee_risk(self):
+        # ₹100 budget, 0.11% round-trip costs: 100 / (2 + 0.55) = 39 shares
+        r = rk.position_size(25000, 1, 500, 498, max_alloc_pct=100, cost_pct=0.11, risk_amount=100)
+        self.assertEqual(r["units"], 39)
+        self.assertLessEqual(r["risk_amount"], 100)
+        self.assertAlmostEqual(r["risk_pct_of_capital"], 0.3978, places=3)
+        same = rk.position_size(25000, 0.4, 500, 498, max_alloc_pct=100, cost_pct=0.11)
+        self.assertEqual(same["units"], r["units"])          # ₹100 of ₹25,000 is 0.4%
+        with self.assertRaises(ValueError):
+            rk.position_size(25000, 1, 500, 498, risk_amount=0)
+
+    def test_cost_share_note(self):
+        tight = rk.position_size(25000, 0.4, 500, 498, max_alloc_pct=100, cost_pct=0.11)
+        self.assertTrue(any(n.startswith("Charges take 22%") for n in tight["notes"]))
+        wide = rk.position_size(25000, 0.4, 500, 495, max_alloc_pct=100, cost_pct=0.11)
+        self.assertFalse(any(n.startswith("Charges take") for n in wide["notes"]))
+        quiet = rk.position_size(25000, 0.4, 500, 498, max_alloc_pct=100, cost_pct=0.11, cost_warn_pct=50)
+        self.assertFalse(any(n.startswith("Charges take") for n in quiet["notes"]))
+
+    def test_cli_risk_amt(self):
+        import contextlib
+        import io
+        import json
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rk.main(["size", "--capital", "25000", "--risk-amt", "100", "--entry", "500", "--stop", "495",
+                            "--max-alloc-pct", "100", "--cost-pct", "0.11", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["units"], 18)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rk.main(["size", "--capital", "25000", "--risk-amt", "100", "--risk-pct", "1", "--entry", "500",
+                     "--stop", "495"])
+
     def test_wrong_side_stop_rejected(self):
         with self.assertRaises(ValueError):
             rk.position_size(100000, 1, 100, 105)
