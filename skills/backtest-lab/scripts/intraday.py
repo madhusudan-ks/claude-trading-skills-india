@@ -239,9 +239,14 @@ class Strategy:
             if k not in self.DEFAULTS:
                 raise IntradayError(f"{self.name}: unknown parameter {k!r}; known: {', '.join(self.DEFAULTS)}")
             try:
-                p[k] = type(self.DEFAULTS[k])(float(v)) if isinstance(self.DEFAULTS[k], int) else float(v)
+                x = float(v)
             except (TypeError, ValueError):
                 raise IntradayError(f"{self.name}: {k}={v!r} is not a number") from None
+            if isinstance(self.DEFAULTS[k], int):
+                if not x.is_integer():
+                    raise IntradayError(f"{self.name}: {k} takes whole numbers; got {v!r}")
+                x = int(x)
+            p[k] = x
         self.p = p
         self.check()
 
@@ -586,7 +591,7 @@ def load_inputs(csvs=None, folder=None, symbols=None) -> tuple[dict, list]:
         sym = symbol_from_path(p)
         if want and sym not in want:
             continue
-        if want is None and " " in sym:
+        if want is None and " " in sym and p not in explicit:
             continue                       # an index file such as "NIFTY 50-5minute.csv", not a stock
         if not p.is_file():
             raise IntradayError(f"file not found: {p}")
@@ -1032,25 +1037,29 @@ class Engine:
                            "info": sig.get("info") or {}}
 
     def snapshot(self, sym: str) -> dict:
-        """Replay one symbol's bars through the strategy and report its state on the LAST bar,
-        with the order it would place now. Used by the scanner, so it and the backtest agree."""
-        self.strategy.reset(self.iv)
-        self._books()
+        """Run the backtest over this symbol's bars, fills included, and report the strategy's state on
+        the LAST bar with the order it would place now. Because the fills are simulated, a stock whose
+        buy-stop would already have filled today is 'done' (one entry per stock per day), exactly as in
+        the backtest. Used by the scanner. Meant for deterministic strategies such as vwap-retest."""
         ind = self.ind[sym]
-        v = None
-        for i in range(len(ind["date"])):
-            self.today = ind["date"][i].date()
-            v = View(ind, i, self.day0[sym][i], sym, self.iv)
-            self.strategy.observe(sym, v, self.ctx)
-        if v is None:
-            return {"state": {"phase": "no-data"}, "signal": None, "plan": None, "window_open": False}
+        if not ind["date"]:
+            return {"state": {"phase": "no-data"}, "signal": None, "plan": None, "window_open": False,
+                    "entered_today": []}
+        self.run()
+        i = len(ind["date"]) - 1
+        v = View(ind, i, self.day0[sym][i], sym, self.iv)
+        self.today = v.ts.date()
+        entered = [{"time": t["entry_ts"], "entry": t["entry_price"], "exit_reason": t["exit_reason"]}
+                   for t in self.trades if t["symbol"] == sym and t["entry_ts"].date() == self.today]
+        if sym in self.pos and self.pos[sym]["ts"].date() == self.today:
+            entered.append({"time": self.pos[sym]["ts"], "entry": self.pos[sym]["entry"], "exit_reason": None})
         sig = self.strategy.on_bar(sym, v, self.ctx)
         plan = None
         if sig:
             ref = sig["level"] if sig.get("kind") == "stop" else v("close")
             plan = self.size(ref, sig["stop"], sig["target"], self.cfg.max_exposure)
         return {"state": self.strategy.state(sym), "signal": sig, "plan": plan, "window_open": self.in_window(v.ts),
-                "next_bar": v.closes_at, "view": v}
+                "next_bar": v.closes_at, "view": v, "entered_today": entered}
 
     def result(self) -> dict:
         return {"trades": self.trades, "skipped": self.skipped, "events": self.events,

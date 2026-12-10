@@ -103,6 +103,13 @@ class TestScan(unittest.TestCase):
             self.assertIn("spread", ex["AAA"])
             self.assertIn("exclusion list", ex["BBB"])
 
+    def test_stale_quote_holds_ready(self):
+        with Folder() as f:
+            r = run_scan(f, at("09:50"), cfg=cfg(), spreads={"AAA": {"spread_pct": None, "stale": True}})
+            aaa = next(c for c in r["candidates"] if c["symbol"] == "AAA")
+            self.assertEqual(aaa["status"], "HELD")
+            self.assertIn("quote older than 2 minutes", aaa["setup"])
+
     def test_market_not_checked_holds_ready(self):
         with Folder(market=False) as f:
             r = run_scan(f, at("09:50"), cfg=cfg())
@@ -128,6 +135,12 @@ class TestScan(unittest.TestCase):
             self.assertEqual(states["AAA"], "SETUP")
             self.assertEqual(states["BBB"], "WATCH")
             self.assertTrue(all(0 <= c["score"] <= 100 for c in r["candidates"]))
+
+    def test_done_after_the_buy_stop_would_have_filled(self):
+        with Folder() as f:
+            aaa = next(c for c in run_scan(f, at("10:05"), cfg=cfg())["candidates"] if c["symbol"] == "AAA")
+            self.assertEqual(aaa["status"], "DONE")
+            self.assertIn("09:50", aaa["setup"])
 
     def test_ranks(self):
         self.assertEqual(sc.ranks([1, 2, 3]), [0.0, 0.5, 1.0])

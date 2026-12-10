@@ -64,6 +64,23 @@ Opt-in personal rules for a small intraday account. Defaults are unchanged.
   - The journal folder is refused inside the repository, and `.intraday-desk/` is ignored by git.
 - `backtest-lab` `intraday.py`: reports carry a `strategy_version` (name plus a parameter
   fingerprint). The engine's `snapshot` sizes a plan even when a filter holds the setup back.
+- Fixes from the branch review:
+  - **Gate.**
+    - The 15:00 MIS cut-off now applies only to intraday. A delivery or F&O window with only
+      `--no-entries-before` no longer blocks from 15:00.
+    - `--charges 0` is a real value. Not passing `--charges` now means "unknown".
+    - `--max-open-positions` with a past `--as-of` ignores trades opened later.
+  - **`kite_data.py`.**
+    - A 403 `PermissionException` now says the app lacks access, not "token expired".
+    - "Today" is the IST date.
+  - **`ta.py`.** The data check counts bars per session correctly for 10- and 60-minute data.
+  - **Scanner.**
+    - The snapshot simulates fills, so a stock whose buy-stop would already have filled is DONE,
+      never a second READY.
+    - A quote older than 2 minutes holds the setup back. It no longer skips the spread filter.
+  - **`intraday.py`.**
+    - Whole-number strategy parameters reject values such as 4.5 instead of truncating them.
+    - A CSV named with a space and passed with `--csv` is loaded.
 
 ## 1.3.0 — 2026-11-13
 

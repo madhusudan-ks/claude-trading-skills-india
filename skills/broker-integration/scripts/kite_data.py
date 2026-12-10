@@ -179,9 +179,17 @@ class KiteClient:
                 if e.code == 429 and attempt < RETRIES:
                     self.sleep(1.0 * (attempt + 1))
                     continue
-                if e.code == 403 or "TokenException" in info:
+                if "TokenException" in info:
                     raise KiteError("Kite rejected the access token (expired or invalid). Tokens expire "
                                     "daily: run `login-url` and `session` again.") from None
+                if "PermissionException" in info:
+                    raise KiteError(f"Kite refused {path}: {info}. Your app is not allowed this data "
+                                    "(historical candles and quotes need the paid Connect plan); logging in "
+                                    "again will not fix it. Check the app's plan on developers.kite.trade.") from None
+                if e.code == 403:
+                    raise KiteError(f"Kite answered HTTP 403 for {path}: {info}. Either the token expired "
+                                    "(run `login-url` and `session` again) or the app lacks permission for "
+                                    "this data.") from None
                 raise KiteError(f"Kite answered HTTP {e.code} for {path}: {info}") from None
             except urllib.error.URLError as e:
                 if attempt < RETRIES:
@@ -352,7 +360,7 @@ def depth_check(client: KiteClient, token: int, interval: str = "5minute", max_y
                 today: date | None = None, now: datetime | None = None, probe_limit: bool = True,
                 progress=None) -> dict:
     """Walk back chunk by chunk until history runs out; probe the per-request limit; check the data."""
-    today = today or date.today()
+    today = today or datetime.now(ta.IST).date()
     chunk = MAX_DAYS[interval] - 1
     earliest, empty_run, end, req = None, 0, today, 0
     floor = today - timedelta(days=365 * max_years)
@@ -488,7 +496,7 @@ def main(argv=None) -> int:
         if a.cmd == "history":
             out = Path(a.out).expanduser().resolve() if a.out else data_dir() / f"{row['tradingsymbol']}-{a.interval}.csv"
             old = ta.load_csv(str(out)) if out.exists() else []
-            end = a.end or date.today()
+            end = a.end or datetime.now(ta.IST).date()
             start = a.start or (old[-1]["date"].date() if old else end - timedelta(days=365))
             res = fetch_history(client, token, a.interval, start, end, a.chunk_days,
                                 progress=lambda k, n, x, y: print(f"  {k}/{n} {x:%Y-%m-%d} to {y:%Y-%m-%d}",

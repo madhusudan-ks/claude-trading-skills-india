@@ -196,7 +196,10 @@ def describe(snap: dict, f: dict, cfg, gates: dict) -> tuple[str, str, dict | No
     st, sig, plan = snap["state"], snap["signal"], snap["plan"]
     phase = st.get("phase")
     if phase == "done":
-        return "DONE", "already entered today in this replay", None
+        e = (snap.get("entered_today") or [{}])[0]
+        when = f" at {e['time']:%H:%M} ({e['entry']:.2f})" if e.get("time") else ""
+        return "DONE", (f"the setup's buy-stop would already have filled today{when}: one entry per stock per "
+                        "day, as in the backtest"), None
     if sig and not sig.get("blocked"):
         rr = plan["rr"] if plan and plan.get("qty") else None
         order = {"buy_stop": sig["level"], "stop": sig["stop"], "target": sig["target"],
@@ -295,7 +298,9 @@ def scan(folder, watchlist: list, now: datetime, cfg=None, params=None, market_c
                         market=market, sectors={sym: sec_rows} if sec_rows else None)
         snap = eng.snapshot(sym)
         f = features(rows, snap, now)
-        f["spread_pct"] = (spreads.get(sym) or {}).get("spread_pct")
+        quote = spreads.get(sym) or {}
+        f["spread_pct"] = quote.get("spread_pct")
+        f["quote_stale"] = bool(quote.get("stale"))
         f["sector"] = w.get("sector")
         f["sector_checked"] = sec_rows is not None
         f["sector_reason"] = sec_why
@@ -313,7 +318,8 @@ def scan(folder, watchlist: list, now: datetime, cfg=None, params=None, market_c
             excluded.append({"symbol": sym, "reason": f"spread {f['spread_pct']:.3f}% over {max_spread_pct:g}%"})
             continue
         gates = {"NIFTY not checked": market is not None or not need_market,
-                 "sector not checked": sec_rows is not None or not need_sector}
+                 "sector not checked": sec_rows is not None or not need_sector,
+                 "spread unknown (quote older than 2 minutes)": not f["quote_stale"]}
         status, text, order = describe(snap, f, cfg, gates)
         cands.append({"symbol": sym, "note": w.get("note", ""), "features": f, "status": status, "setup": text,
                       "order": order})

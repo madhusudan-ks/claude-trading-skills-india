@@ -165,6 +165,13 @@ class TestHistory(unittest.TestCase):
 
 class TestErrors(unittest.TestCase):
     def test_expired_token(self):
+        fake = FakeKite(fail=[(403, {"status": "error", "error_type": "PermissionException",
+                                     "message": "Insufficient permission for that call."})])
+        with self.assertRaises(kd.KiteError) as e:
+            client(fake).profile()
+        self.assertIn("not allowed this data", str(e.exception))
+        self.assertIn("Insufficient permission", str(e.exception))
+        self.assertNotIn("expired or invalid", str(e.exception))
         fake = FakeKite(fail=[(403, {"status": "error", "error_type": "TokenException", "message": "expired"})])
         with self.assertRaisesRegex(kd.KiteError, "expire"):
             client(fake).profile()

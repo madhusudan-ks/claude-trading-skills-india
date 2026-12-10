@@ -403,6 +403,16 @@ class TestData(unittest.TestCase):
         self.assertEqual(ib.symbol_from_path("BAJAJ-AUTO-5minute.csv"), "BAJAJ-AUTO")
         self.assertEqual(ib.symbol_from_path("tcs.csv"), "TCS")
 
+    def test_named_csv_with_a_space_is_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "M M-5minute.csv")
+            write_bars(p, day_bars(D1))
+            data, _ = ib.load_inputs([p])
+            self.assertEqual(list(data), ["M M"])
+            write_bars(os.path.join(tmp, "AAA-5minute.csv"), day_bars(D1))
+            data, _ = ib.load_inputs(folder=tmp)                   # found by folder: an index-style name
+            self.assertEqual(list(data), ["AAA"])
+
     def test_daily_and_end_stamped_refused(self):
         daily = [{"date": datetime(2026, 9, d), "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1} for d in (7, 8, 9)]
         with self.assertRaises(ib.IntradayError):

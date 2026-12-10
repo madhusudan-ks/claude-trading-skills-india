@@ -724,7 +724,7 @@ def check_intraday(rows: list, now: datetime | None = None) -> dict:
     if iv is None:
         add("not-intraday", "Every bar is on a different day: this looks like daily data.")
     else:
-        expected = SESSION_MINUTES // iv
+        expected = -(-SESSION_MINUTES // iv)     # bars START 09:15 up to the last start before 15:30
         outside = [r for r in rows if not _OPEN_M <= _minute(r["date"]) < _CLOSE_M]
         if outside:
             add("outside-session", f"{len(outside)} bar(s) start outside 09:15-15:30, first at "

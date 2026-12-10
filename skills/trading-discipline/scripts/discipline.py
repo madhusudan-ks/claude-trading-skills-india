@@ -340,7 +340,7 @@ def _item(items: list, name: str, status: str, detail: str) -> None:
 
 def gate(entry: float, stop: float | None = None, target: float | None = None, qty: float | None = None,
          capital: float | None = None, risk_pct_limit: float = 1.0, side: str | None = None,
-         segment: str = "equity", charges: float = 0.0, regime: str | None = None,
+         segment: str = "equity", charges: float | None = None, regime: str | None = None,
          minutes_since_last_loss: float | None = None, revenge_minutes: float = 30.0,
          plan_written: bool | None = None, fno_ban: bool | None = None, surveillance: bool | None = None,
          event_in_window: bool | None = None, circuit_locked: bool | None = None,
@@ -436,7 +436,7 @@ def gate(entry: float, stop: float | None = None, target: float | None = None, q
             rr = reward / unit_risk
             basis, net_ok = "", True
             if rr_after_costs:
-                if qty and charges:
+                if qty and charges is not None:
                     rr = (reward * qty - charges) / (unit_risk * qty + charges)
                     basis = f" after {inr(charges)} charges"
                 else:
@@ -525,11 +525,13 @@ def gate(entry: float, stop: float | None = None, target: float | None = None, q
     window_rule = no_entries_before is not None or no_entries_after is not None
     if segment == "intraday" or window_rule:
         name = "intraday-cutoff" if segment == "intraday" else "entry-window"
-        cutoff = no_entries_after or dt.time(15, 0)
+        # The 15:00 default (MIS auto square-off) is an intraday rule only; a delivery or F&O window
+        # has a cut-off only when one is given.
+        cutoff = no_entries_after or (dt.time(15, 0) if segment == "intraday" else None)
         if now is None:
             if window_rule:
                 _item(items, name, "WARN", "Order time unknown: give --time to check your entry window.")
-        elif now >= cutoff:
+        elif cutoff is not None and now >= cutoff:
             why = ("brokers auto square-off MIS around 15:15-15:20. Too little time for the trade to work."
                    if no_entries_after is None else f"no fresh entries from {cutoff:%H:%M} (your rule).")
             _item(items, name, "BLOCK", f"{now:%H:%M} IST: {why}")
@@ -539,8 +541,9 @@ def gate(entry: float, stop: float | None = None, target: float | None = None, q
             _item(items, name, "BLOCK", f"{now:%H:%M} IST is before your {no_entries_before:%H:%M} start: "
                   "let the opening volatility settle.")
         else:
-            start = f"after the {no_entries_before:%H:%M} start and " if no_entries_before else ""
-            _item(items, name, "PASS", f"{now:%H:%M} IST, {start}before the {cutoff:%H:%M} cut-off.")
+            start = f"after the {no_entries_before:%H:%M} start" if no_entries_before else ""
+            end = f"before the {cutoff:%H:%M} cut-off" if cutoff else ""
+            _item(items, name, "PASS", f"{now:%H:%M} IST, {' and '.join(x for x in (start, end) if x)}.")
 
     # 7b. Trade-count and open-position limits from the journal
     day = as_of or dt.datetime.now(IST).date()
@@ -554,7 +557,7 @@ def gate(entry: float, stop: float | None = None, target: float | None = None, q
             used = [t for t in journal_trades if t["date"] == day]
             what = f"{len(used)} trade(s) already entered on {day}"
         else:
-            used = [t for t in journal_trades if t["status"] == "open"]
+            used = [t for t in journal_trades if t["status"] == "open" and t["date"] <= day]
             syms = ", ".join(t["symbol"] for t in used if t["symbol"])
             what = f"{len(used)} open position(s)" + (f" ({syms})" if syms else "")
         if len(used) >= limit:
@@ -798,7 +801,7 @@ def _gate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--side", choices=["long", "short"])
     p.add_argument("--segment", choices=["equity", "intraday", "futures", "options-buy", "options-sell"],
                    default="equity")
-    p.add_argument("--charges", type=float, default=0.0, help="estimated round-trip charges in ₹")
+    p.add_argument("--charges", type=float, help="estimated round-trip charges in ₹ (0 is a real value)")
     p.add_argument("--regime", help="label from the market-regime skill, e.g. risk-on / risk-off / sideways")
     p.add_argument("--minutes-since-last-loss", type=float)
     p.add_argument("--revenge-minutes", type=float, default=30.0)

@@ -260,5 +260,26 @@ class TestCli(unittest.TestCase):
             self.assertEqual((last["date"][-8:], last["partial"]), ("15:15:00", True))
 
 
+class TestBarsPerSession(unittest.TestCase):
+    def session(self, interval, drop=None):
+        rows, t = [], datetime(2026, 9, 1, 9, 15)
+        while t.hour * 60 + t.minute < 15 * 60 + 30:
+            if t.strftime("%H:%M") != drop:
+                rows.append({"date": t, "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1000})
+            t += timedelta(minutes=interval)
+        return rows
+
+    def test_intervals_that_do_not_divide_the_session(self):
+        for iv, n in ((10, 38), (60, 7), (5, 75), (15, 25)):
+            rows = self.session(iv)
+            self.assertEqual(len(rows), n)
+            chk = ta.check_intraday(rows, now=datetime(2026, 9, 2, 20, 0))
+            self.assertEqual(chk["bars_per_session"], n, iv)
+            self.assertNotIn("missing-bars", {i["kind"] for i in chk["issues"]}, iv)
+        for iv, drop in ((10, "15:25"), (60, "15:15")):
+            chk = ta.check_intraday(self.session(iv, drop), now=datetime(2026, 9, 2, 20, 0))
+            self.assertIn("missing-bars", {i["kind"] for i in chk["issues"]}, iv)
+
+
 if __name__ == "__main__":
     unittest.main()

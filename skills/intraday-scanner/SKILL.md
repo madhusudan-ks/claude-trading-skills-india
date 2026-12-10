@@ -53,7 +53,9 @@ Setup states: **WATCH** (levels above price), **SETUP** (broken out and waiting 
 retested and waiting for a green confirmation candle), **READY** (buy-stop valid for the next bar
 only, stop under the retest low, target, quantity for ₹100 risk with costs, R:R after costs), and
 **HELD** (a confirmed setup that fails a rule: below 2:1 after costs, outside 09:30-14:45, a filter,
-or NIFTY/sector not checked).
+NIFTY/sector not checked, or a quote older than 2 minutes), and **DONE** (the setup's buy-stop would
+already have filled today; the scanner simulates fills as the backtest does, so there is one entry
+per stock per day).
 
 ## Before acting on READY
 

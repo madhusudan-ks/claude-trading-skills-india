@@ -137,6 +137,9 @@ class TestSetupSteps(unittest.TestCase):
                 strat(**p)
         with self.assertRaises(ib.IntradayError):
             strat(or_min=7).reset(5)
+        with self.assertRaises(ib.IntradayError):
+            strat(retest_bars=4.5)                                   # whole numbers only, never truncated
+        self.assertEqual(strat(retest_bars="4.0").p["retest_bars"], 4)
 
 
 class TestFilters(unittest.TestCase):
@@ -237,6 +240,28 @@ class TestSnapshot(unittest.TestCase):
         self.assertAlmostEqual(sig["stop"], t["stop"])
         self.assertAlmostEqual(sig["target"], t["target"])
         self.assertEqual(snap["plan"]["qty"], t["qty"])
+
+    def test_snapshot_after_a_fill_is_done(self):
+        rows = stock(MAIN)
+        idx = {r["date"].strftime("%H:%M"): i for i, r in enumerate(rows) if r["date"].date() == TODAY}
+        snap = ib.Engine({"AAA": rows[:idx["10:30"] + 1]}, strat(**ORH_ONLY), cfg()).snapshot("AAA")
+        self.assertEqual(snap["state"]["phase"], "done")
+        self.assertIsNone(snap["signal"])
+        self.assertEqual(snap["entered_today"][0]["time"].strftime("%H:%M"), "09:50")
+
+    def test_no_second_setup_after_a_fill(self):
+        # After the 09:50 fill, a fresh breakout-retest-confirmation of the 10:00 swing high must not
+        # give a new order: the backtest allows one entry per stock per day.
+        over = dict(MAIN, **{"10:00": (100.95, 101.6, 100.9, 101.5), "10:05": (101.5, 101.55, 101.2, 101.3),
+                             "10:10": (101.3, 101.35, 101.0, 101.1), "10:15": (101.1, 101.8, 101.05, 101.75),
+                             "10:20": (101.75, 101.8, 101.5, 101.55), "10:25": (101.55, 101.75, 101.52, 101.72)})
+        rows = stock(over, rest=(101.7, 101.75, 101.65, 101.7))
+        res = ib.run({"AAA": rows}, strat(use_pdh=0), cfg())
+        self.assertEqual(len(res["trades"]), 1)
+        idx = {r["date"].strftime("%H:%M"): i for i, r in enumerate(rows) if r["date"].date() == TODAY}
+        for hhmm in ("09:50", "10:00", "10:25"):            # the old snapshot signalled at 09:50 and 10:00
+            snap = ib.Engine({"AAA": rows[:idx[hhmm] + 1]}, strat(use_pdh=0), cfg()).snapshot("AAA")
+            self.assertIsNone(snap["signal"], hhmm)
 
     def test_snapshot_states(self):
         rows = stock(MAIN)

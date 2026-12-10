@@ -226,9 +226,14 @@ class TestPersonalRules(unittest.TestCase):
         self.assertEqual(self.item(self.gate(min_rr=2, rr_after_costs=True), "target")["status"], "PASS")
 
     def test_rr_after_costs_needs_charges(self):
-        r = self.gate(charges=0, min_rr=2, rr_after_costs=True)
+        r = self.gate(charges=None, min_rr=2, rr_after_costs=True)
         self.assertEqual(self.item(r, "target")["status"], "WARN")
         self.assertIn("before costs", self.item(r, "target")["detail"])
+
+    def test_rr_after_costs_with_zero_charges(self):
+        r = self.gate(charges=0, min_rr=2, rr_after_costs=True)      # a zero-cost broker: 12/5 = 2.4
+        self.assertEqual(self.item(r, "target")["status"], "PASS")
+        self.assertIn("2.40:1 after ₹0 charges", self.item(r, "target")["detail"])
 
     def test_risk_amount_cap(self):
         self.assertEqual(self.item(self.gate(risk_amt_limit=100), "risk-amount")["status"], "PASS")  # ₹100
@@ -253,6 +258,17 @@ class TestPersonalRules(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.gate(no_entries_before=dt.time(14, 0), no_entries_after=dt.time(10, 0))
 
+    def test_delivery_start_only_window_has_no_mis_cutoff(self):
+        r = self.gate(segment="equity", now=dt.time(15, 5), no_entries_before=dt.time(9, 30))
+        item = self.item(r, "entry-window")
+        self.assertEqual(item["status"], "PASS")
+        self.assertNotIn("square-off", item["detail"])
+        self.assertNotIn("cut-off", item["detail"])
+        self.assertIn("entry-window", self.gate(segment="equity", now=dt.time(9, 20),
+                                                no_entries_before=dt.time(9, 30))["blocks"])
+        r = self.gate(now=dt.time(15, 5), no_entries_before=dt.time(9, 30))       # intraday keeps 15:00
+        self.assertIn("square-off", self.item(r, "intraday-cutoff")["detail"])
+
     def test_trades_today_and_open_positions(self):
         t = journal("discipline_pilot.csv")
         day = D(2026, 12, 9)                              # INFY closed + TCS open entered that day
@@ -264,6 +280,11 @@ class TestPersonalRules(unittest.TestCase):
         self.assertIn("TCS", self.item(r, "open-positions")["detail"])
         self.assertEqual(self.item(self.gate(journal_trades=t, max_open_positions=2), "open-positions")["status"],
                          "PASS")
+
+    def test_open_positions_respect_as_of(self):
+        t = journal("discipline_pilot.csv")              # TCS opened 2026-12-09 and still open
+        r = self.gate(as_of=D(2026, 12, 8), journal_trades=t, max_open_positions=1)
+        self.assertEqual(self.item(r, "open-positions")["status"], "PASS")
 
     def test_count_limits_need_journal(self):
         r = self.gate(max_trades_per_day=2, max_open_positions=1)
