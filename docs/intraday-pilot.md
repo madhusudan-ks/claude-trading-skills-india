@@ -93,7 +93,33 @@ python3 skills/trading-discipline/scripts/discipline.py review bt-random.csv
 unless it beats it after costs, in every time period of `--split 60/20/20`, not just in-sample.
 Passing the research gates is a reason to start paper trading, not to trade with real money.
 
+## Testing the VWAP breakout-retest hypothesis
+
+```bash
+# Data: 5-minute history for the watchlist, NIFTY 50 and each sector index (kite_data.py history)
+python3 skills/backtest-lab/scripts/intraday.py run --dir ~/.kite/data --watchlist watchlist.csv     --strategy vwap-retest --baseline 20 --trades-csv bt-vwap.csv --skipped-csv bt-vwap-skipped.csv
+python3 skills/backtest-lab/scripts/intraday.py sweep --dir ~/.kite/data --watchlist watchlist.csv     --strategy vwap-retest --grid rvol_min=1.2,1.5,2 retest_bars=4,6,8
+```
+
+Choose on in-sample, check validation once and run `--reveal-oos` only at the end. If the setup
+does not beat `beats-random` and stay positive out of sample, it has no edge: change the idea, not
+the parameters.
+
+## Daily routine (IST)
+
+| Time | Do | Command |
+|---|---|---|
+| 09:00-09:15 | Kite login, news and corporate actions, update `--exclude` (ASM/GSM, results today) | `kite_data.py login-url`, `session` |
+| 09:15-09:30 | Watch the open. No entries | |
+| 09:30-10:00 | Scan and shortlist | `scan.py --dir ~/.kite/data --watchlist watchlist.csv --refresh --exclude today.txt` |
+| 10:00-12:00 | Main setup window: rescan after each 5-minute close | same scan; READY → breaker, gate, then place by hand |
+| 12:00-13:30 | Be selective; skip marginal setups | |
+| 13:30-14:45 | Second setup window | |
+| 14:45 on | No new entries | |
+| By 15:15 | Close open positions by hand and confirm flat | |
+| After close | Journal every trade and every READY setup you skipped, review | `discipline.py review journal.csv` |
+
 ## Not covered yet
 
-The intraday scanner and the VWAP breakout-retest rules are later stages.
+Paper-trading workflow and journal fields for skipped setups are the next stage.
 NSE's 2027 holiday list is added once the official circular is published.

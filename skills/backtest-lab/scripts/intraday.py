@@ -35,8 +35,10 @@ Examples
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import importlib.util
+import itertools
 import math
 import random
 import re
@@ -69,6 +71,8 @@ NOT_A_CANDIDATE = ("Reference strategy for checking the engine, not a trading ca
 SURVIVORSHIP = ("A watchlist chosen today has survivorship bias: it leaves out stocks that were not "
                 "liquid, or not listed, during the test period. Results look better than they would have.")
 NOT_PROOF = "A backtest describes the past. Passing these gates is not proof of future profit."
+HYPOTHESIS = ("vwap-retest is the pilot's hypothesis, not a proven edge. Tune it with `sweep` on in-sample "
+              "data, check validation once, and look at out-of-sample data only at the very end.")
 FATAL_ISSUES = {"not-intraday", "end-stamped", "unsorted-or-duplicate", "bad-ohlc", "off-grid"}
 
 
@@ -160,7 +164,9 @@ class View:
 
     v("close") is this bar, v("close", 1) the bar before; a negative `back` raises LookAheadError.
     v.today("high") lists this session's values so far. Keys: date open high low close volume vwap
-    ema9 ema20 rsi atr rvol bar_rvol pdh pdl pdc above_vwap.
+    ema9 ema20 rsi atr rvol bar_rvol pdh pdl pdc above_vwap; the last COMPLETED 15-minute bar as
+    c15_close c15_ema9 c15_ema20 c15_vwap c15_end; NIFTY direction as mkt_ok mkt_close mkt_ema20
+    mkt_open and the sector index as sec_ok sec_close sec_ema20 sec_open (None = unknown).
     """
     __slots__ = ("__ind", "__i", "__day0", "symbol", "interval")
 
@@ -208,6 +214,12 @@ class Context:
     def entries_today(self, symbol: str | None = None) -> int:
         return self._e.entries_on(self._e.today, symbol)
 
+    def has_market(self) -> bool:
+        return self._e.has_market
+
+    def has_sector(self, symbol: str) -> bool:
+        return symbol in self._e.sector_syms
+
 
 # ---------------------------------------------------------------------------
 # Reference strategies (NOT candidates)
@@ -237,10 +249,17 @@ class Strategy:
     def reset(self, interval: int) -> None:
         self.interval = interval
 
+    def observe(self, symbol: str, v: View, ctx: Context) -> None:
+        """Called on EVERY bar close of every symbol (also outside the entry window), before on_bar."""
+
     def on_bar(self, symbol: str, v: View, ctx: Context):
         """Return None or {"kind": "market"|"stop", "level": (stop orders), "stop", "target",
-        "score" (higher ranks first), "setup"}."""
+        "score" (higher ranks first), "setup", "info" (dict, kept with the trade)}. Add
+        "blocked": reason to log a valid setup that a filter rejected."""
         return None
+
+    def state(self, symbol: str) -> dict:
+        return {}
 
     def manage(self, symbol: str, v: View, pos: dict):
         """Optional, on each bar close while in a trade: None, {"exit": True} (sell at the next open)
@@ -311,12 +330,200 @@ class RandomEntry(Strategy):
                 "score": score, "setup": "random"}
 
 
-STRATEGIES = {s.name: s for s in (OpeningRangeBreakout, RandomEntry)}
+def swing_high_at(highs: list, j: int, k: int) -> bool:
+    """Bar j is a swing high when its high beats the k bars on each side (known only k bars later)."""
+    if j - k < 0 or j + k >= len(highs):
+        return False
+    h = highs[j]
+    return all(h > highs[x] for x in range(j - k, j)) and all(h > highs[x] for x in range(j + 1, j + k + 1))
+
+
+class VwapRetest(Strategy):
+    name = "vwap-retest"
+    candidate = True
+    summary = ("The pilot hypothesis, untested: a 5-minute close above resistance (previous-day high, "
+               "opening-range high or the latest intraday swing high) above VWAP, 9 EMA > 20 EMA, RVOL >= "
+               "rvol_min; a retest of the level within retest_bars; a green confirmation candle closing in "
+               "its upper half above the level and VWAP. Buy-stop above that candle, stop under the retest "
+               "low, target target_r x risk. Filters: last completed 15-minute bar 9 > 20 EMA, NIFTY and "
+               "sector index above their 15-minute EMA 20 and the day's open.")
+    DEFAULTS = {"rvol_min": 1.5, "break_atr": 0.1, "retest_bars": 6, "retest_tol_atr": 0.25, "fail_atr": 0.5,
+                "stop_atr": 0.1, "target_r": 3.0, "swing_k": 2, "or_min": 15, "use_pdh": 1, "use_orh": 1,
+                "use_swing": 1, "ctx15": 1, "market": 1, "sector": 1, "vwap_exit": 0, "be_at_r": 0.0}
+    HELP = {"rvol_min": "minimum time-of-day relative volume on the breakout bar",
+            "break_atr": "the breakout close must clear the level by this many ATRs (a wick is not a break)",
+            "retest_bars": "bars allowed for the retest, and then for the confirmation",
+            "retest_tol_atr": "a retest dips to within this many ATRs of the level",
+            "fail_atr": "a close this many ATRs below the level cancels the setup",
+            "stop_atr": "stop this many ATRs under the retest low",
+            "target_r": "target as a multiple of the risk (3 leaves about 2:1 after costs)",
+            "swing_k": "bars each side that define an intraday swing high",
+            "or_min": "opening range in minutes; no breakout counts before it ends",
+            "use_pdh": "1 = previous-day high is a level", "use_orh": "1 = opening-range high is a level",
+            "use_swing": "1 = latest intraday swing high is a level",
+            "ctx15": "1 = last completed 15-minute bar must have 9 EMA > 20 EMA",
+            "market": "1 = NIFTY must be up (needs --market-csv)", "sector": "1 = sector index must be up",
+            "vwap_exit": "1 = exit at the next open after a close below VWAP",
+            "be_at_r": "move the stop to entry once price reaches this many R (0 = off)"}
+
+    def check(self):
+        p = self.p
+        if p["rvol_min"] < 0 or p["break_atr"] < 0 or p["retest_tol_atr"] < 0 or p["fail_atr"] <= 0 \
+                or p["stop_atr"] < 0 or p["target_r"] <= 0 or p["retest_bars"] < 1 or p["swing_k"] < 1 \
+                or p["or_min"] < 0 or p["be_at_r"] < 0:
+            raise IntradayError("vwap-retest: a parameter is out of range")
+        if not (p["use_pdh"] or p["use_orh"] or p["use_swing"]):
+            raise IntradayError("vwap-retest: turn on at least one level type")
+
+    def reset(self, interval):
+        super().reset(interval)
+        if self.p["or_min"] % interval:
+            raise IntradayError(f"vwap-retest: or_min={self.p['or_min']} is not a multiple of {interval} minutes")
+        m = 9 * 60 + 15 + self.p["or_min"]
+        self.or_end, self.or_bars = dtime(m // 60, m % 60), self.p["or_min"] // interval
+        self.st = {}
+
+    @staticmethod
+    def _day(d):
+        return {"day": d, "orh": None, "orl": None, "or_n": 0, "swing": None, "highs": [], "used": set(),
+                "phase": "watch", "kind": None, "level": None, "break_ts": None, "break_rvol": None,
+                "since": 0, "retest_ts": None, "retest_low": None, "ready": None, "last_close": None,
+                "last": None}
+
+    def _drop(self, s, why):
+        s["used"].add((s["kind"], round(s["level"], 6)))
+        s["last"] = f"{why}: {s['kind']} {s['level']:.2f}"
+        s.update(phase="watch", kind=None, level=None, break_ts=None, retest_ts=None, retest_low=None, since=0)
+
+    def levels(self, s, v) -> list:
+        out = []
+        if self.p["use_pdh"] and v("pdh") is not None:
+            out.append(("pdh", v("pdh")))
+        if self.p["use_orh"] and s["orh"] is not None and s["or_n"] == self.or_bars:
+            out.append(("orh", s["orh"]))
+        if self.p["use_swing"] and s["swing"] is not None:
+            out.append(("swing", s["swing"]))
+        return [(k, lv) for k, lv in out if (k, round(lv, 6)) not in s["used"]]
+
+    def observe(self, sym, v, ctx):
+        s = self.st.get(sym)
+        if s is None or s["day"] != v.ts.date():
+            s = self.st[sym] = self._day(v.ts.date())
+        p = self.p
+        o, h, l, c = v("open"), v("high"), v("low"), v("close")
+        atr, vw, t = v("atr"), v("vwap"), v.ts.time()
+        prev = s["last_close"] if s["last_close"] is not None else v("close", 1)
+        s["last_close"], s["ready"] = c, None
+        s["highs"].append(h)
+        if t < self.or_end:
+            s["orh"] = h if s["orh"] is None else max(s["orh"], h)
+            s["orl"] = l if s["orl"] is None else min(s["orl"], l)
+            s["or_n"] += 1
+        k = int(p["swing_k"])
+        j = len(s["highs"]) - 1 - k
+        if swing_high_at(s["highs"], j, k):
+            s["swing"] = s["highs"][j]
+        if ctx.entries_today(sym):
+            s["phase"] = "done"
+        if s["phase"] == "done" or atr is None or vw is None:
+            return
+        if s["phase"] == "watch":
+            if t < self.or_end or prev is None:
+                return
+            crossed = [(lv, kd) for kd, lv in self.levels(s, v)
+                       if prev <= lv + p["break_atr"] * atr and c > lv + p["break_atr"] * atr]
+            if not crossed:
+                return
+            lv, kd = max(crossed)
+            s.update(kind=kd, level=lv)
+            rv = v("rvol")
+            e9, e20 = v("ema9"), v("ema20")
+            if c <= vw:
+                return self._drop(s, "broke below VWAP")
+            if e9 is None or e20 is None or e9 <= e20:
+                return self._drop(s, "broke without 9 > 20 EMA")
+            if rv is None or rv < p["rvol_min"]:
+                return self._drop(s, f"broke on RVOL {'n/a' if rv is None else f'{rv:.2f}'}")
+            s.update(phase="broken", break_ts=v.ts, break_rvol=rv, since=0, last=None)
+            return
+        L = s["level"]
+        if c < L - p["fail_atr"] * atr:
+            return self._drop(s, "failed (closed back under the level)")
+        if s["phase"] == "broken":
+            s["since"] += 1
+            if l <= L + p["retest_tol_atr"] * atr and c >= L - p["retest_tol_atr"] * atr:
+                s.update(phase="retested", retest_ts=v.ts, retest_low=l, since=0)
+            elif s["since"] >= p["retest_bars"]:
+                return self._drop(s, "no retest in time")
+            else:
+                return
+        else:
+            s["since"] += 1
+            s["retest_low"] = min(s["retest_low"], l)
+            if s["since"] > p["retest_bars"]:
+                return self._drop(s, "no confirmation in time")
+        if c > o and c >= (h + l) / 2 and c > L and c > vw:
+            stop = s["retest_low"] - p["stop_atr"] * atr
+            if h > stop:
+                s["ready"] = {"entry": h, "stop": stop, "confirm_ts": v.ts}
+
+    def filters(self, sym, v, ctx):
+        if self.p["ctx15"]:
+            e9, e20 = v("c15_ema9"), v("c15_ema20")
+            if e9 is None or e20 is None:
+                return "15m-context", "15-minute EMAs not warmed up"
+            if e9 <= e20:
+                return "15m-context", f"15-minute 9 EMA {e9:.2f} <= 20 EMA {e20:.2f}"
+        if self.p["market"] and ctx.has_market() and v("mkt_ok") is not True:
+            return "market", "NIFTY not up" if v("mkt_ok") is False else "NIFTY direction unknown at this time"
+        if self.p["sector"] and ctx.has_sector(sym) and v("sec_ok") is not True:
+            return "sector", "sector index not up" if v("sec_ok") is False else "sector direction unknown"
+        return None
+
+    def on_bar(self, sym, v, ctx):
+        s = self.st.get(sym)
+        r = s and s["ready"]
+        if not r or s["phase"] == "done" or ctx.entries_today(sym):
+            return None
+        risk = r["entry"] - r["stop"]
+        sig = {"kind": "stop", "level": r["entry"], "stop": r["stop"], "target": r["entry"] + self.p["target_r"] * risk,
+               "score": s["break_rvol"] or 0.0, "setup": f"vwap-retest:{s['kind']}",
+               "info": {"level": f"{s['kind']} {s['level']:.2f}", "breakout": f"{s['break_ts']:%H:%M}",
+                        "retest": f"{s['retest_ts']:%H:%M}", "retest_low": f"{s['retest_low']:.2f}",
+                        "confirm": f"{r['confirm_ts']:%H:%M}", "break_rvol": f"{s['break_rvol']:.2f}"}}
+        blocked = self.filters(sym, v, ctx)
+        if blocked:
+            sig["blocked"], sig["blocked_detail"] = blocked
+        return sig
+
+    def manage(self, sym, v, pos):
+        if self.p["vwap_exit"] and v("vwap") is not None and v("close") < v("vwap"):
+            return {"exit": True}
+        if self.p["be_at_r"] > 0:
+            r = pos["entry"] - pos["initial_stop"]
+            if r > 0 and v("high") >= pos["entry"] + self.p["be_at_r"] * r:
+                return {"stop": pos["entry"]}
+        return None
+
+    def state(self, sym):
+        s = self.st.get(sym)
+        if not s:
+            return {"phase": "no-data"}
+        out = {k: s[k] for k in ("phase", "kind", "level", "break_ts", "retest_ts", "retest_low", "orh", "orl",
+                                 "swing", "since", "last")}
+        out["ready"] = s["ready"]
+        out["retest_bars"] = int(self.p["retest_bars"])
+        return out
+
+
+STRATEGIES = {s.name: s for s in (VwapRetest, OpeningRangeBreakout, RandomEntry)}
 
 
 def make_strategy(name: str, items=None) -> Strategy:
     if name not in STRATEGIES:
         raise IntradayError(f"unknown strategy {name!r}; known: {', '.join(STRATEGIES)}")
+    if isinstance(items, dict):
+        return STRATEGIES[name](items)
     params = {}
     for it in items or []:
         if "=" not in it:
@@ -357,6 +564,7 @@ def prepare(rows: list, name: str) -> tuple[list, list]:
 
 def load_inputs(csvs=None, folder=None, symbols=None) -> tuple[dict, list]:
     paths = [Path(p).expanduser() for p in csvs or []]
+    explicit = set(paths)
     if folder:
         d = Path(folder).expanduser()
         if not d.is_dir():
@@ -370,6 +578,8 @@ def load_inputs(csvs=None, folder=None, symbols=None) -> tuple[dict, list]:
         sym = symbol_from_path(p)
         if want and sym not in want:
             continue
+        if want is None and " " in sym:
+            continue                       # an index file such as "NIFTY 50-5minute.csv", not a stock
         if not p.is_file():
             raise IntradayError(f"file not found: {p}")
         if sym in data:
@@ -377,7 +587,10 @@ def load_inputs(csvs=None, folder=None, symbols=None) -> tuple[dict, list]:
         try:
             rows = ta.load_csv(str(p))
         except ValueError as e:
-            raise IntradayError(f"{p.name}: {e}") from None
+            if p in explicit or want:
+                raise IntradayError(f"{p.name}: {e}") from None
+            notes.append(f"Skipped {p.name}: not a bar file.")
+            continue
         data[sym], n = prepare(rows, sym)
         notes += n
     if not data:
@@ -387,12 +600,145 @@ def load_inputs(csvs=None, folder=None, symbols=None) -> tuple[dict, list]:
     return data, notes
 
 
+def load_index(path, name: str | None = None) -> tuple[list, list]:
+    """An index (NIFTY 50, a sector index): intraday bars, no volume needed."""
+    path = Path(path).expanduser()
+    name = name or symbol_from_path(path)
+    if not path.is_file():
+        raise IntradayError(f"index file not found: {path}")
+    try:
+        rows = ta.load_csv(str(path))
+    except ValueError as e:
+        raise IntradayError(f"{path.name}: {e}") from None
+    rows, notes = prepare(rows, name)
+    return rows, [n for n in notes if "[zero-volume]" not in n]
+
+
+def load_watchlist(path) -> list:
+    """CSV with a symbol column and optional sector (index name, e.g. NIFTY IT) and note columns."""
+    path = Path(path).expanduser()
+    if not path.is_file():
+        raise IntradayError(f"watchlist not found: {path}")
+    out, seen = [], set()
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        rd = csv.DictReader(fh)
+        cols = {c.strip().lower(): c for c in rd.fieldnames or [] if c}
+        if "symbol" not in cols:
+            raise IntradayError(f"{path.name}: needs a 'symbol' column")
+        for r in rd:
+            sym = (r.get(cols["symbol"]) or "").strip().upper()
+            if not sym or sym.startswith("#") or sym in seen:
+                continue
+            seen.add(sym)
+            out.append({"symbol": sym, "sector": (r.get(cols.get("sector", ""), "") or "").strip().upper() or None,
+                        "note": (r.get(cols.get("note", ""), "") or "").strip()})
+    if not out:
+        raise IntradayError(f"{path.name}: no symbols")
+    return out
+
+
+def find_index_file(folder, name: str):
+    folder = Path(folder).expanduser()
+    if not folder.is_dir():
+        return None
+    want = {f"{name}-5minute.csv".lower(), f"{name}.csv".lower()}
+    return next((p for p in sorted(folder.iterdir()) if p.name.lower() in want), None)
+
+
+def load_context(symbols, watchlist=None, market_csv=None, sector_dir=None, folder=None) -> tuple:
+    """(market rows or None, {symbol: sector rows}, notes). Looks for 'NIFTY 50-5minute.csv' in the
+    data folder when --market-csv is not given."""
+    notes, market = [], None
+    if not market_csv and folder:
+        found = find_index_file(folder, "NIFTY 50")
+        if found:
+            market_csv = found
+            notes.append(f"NIFTY filter uses {found.name} from the data folder.")
+    if market_csv:
+        market, n = load_index(market_csv, "NIFTY 50")
+        notes += n
+    sectors, cache, missing = {}, {}, []
+    sector_of = {w["symbol"]: w["sector"] for w in watchlist or [] if w["sector"]}
+    sdir = sector_dir or folder
+    for sym in symbols:
+        sec = sector_of.get(sym)
+        if not sec:
+            continue
+        if sec not in cache:
+            f = find_index_file(sdir, sec) if sdir else None
+            cache[sec] = load_index(f, sec)[0] if f else None
+            if not f:
+                missing.append(sec)
+        if cache[sec] is not None:
+            sectors[sym] = cache[sec]
+    if missing:
+        notes.append(f"Sector index file not found (sector NOT checked): {', '.join(sorted(set(missing)))}.")
+    return market, sectors, notes
+
+
+# ---------------------------------------------------------------------------
+# 15-minute and index context, aligned so a 5-minute bar sees only completed 15-minute bars
+# ---------------------------------------------------------------------------
+def _bar_end(start: datetime, minutes: int) -> datetime:
+    return min(start + timedelta(minutes=minutes), datetime.combine(start.date(), ta.SESSION_CLOSE))
+
+
+def context15(rows: list, iv: int, minutes: int = 15) -> dict:
+    """For each bar: the last 15-minute bar that had CLOSED by this bar's close."""
+    n = len(rows)
+    out = {k: [None] * n for k in ("c15_close", "c15_ema9", "c15_ema20", "c15_vwap", "c15_end")}
+    if minutes % iv:
+        raise IntradayError(f"{minutes}-minute context cannot be built from {iv}-minute bars")
+    b = ta.resample_intraday(rows, minutes, interval=iv)
+    closes = [x["close"] for x in b]
+    e9, e20, vw = ta.ema(closes, 9), ta.ema(closes, 20), ta.session_vwap(b)
+    ends = [_bar_end(x["date"], minutes) for x in b]
+    k = -1
+    for i, r in enumerate(rows):
+        t = r["date"] + timedelta(minutes=iv)
+        while k + 1 < len(b) and ends[k + 1] <= t:
+            k += 1
+        if k >= 0:
+            out["c15_close"][i], out["c15_ema9"][i], out["c15_ema20"][i] = closes[k], e9[k], e20[k]
+            out["c15_vwap"][i], out["c15_end"][i] = vw[k], ends[k]
+    return out
+
+
+def index_context(rows: list, iv: int, minutes: int = 15) -> dict:
+    b = ta.resample_intraday(rows, minutes, interval=iv)
+    closes = [x["close"] for x in b]
+    day_open: dict = {}
+    for r in rows:
+        day_open.setdefault(r["date"].date(), r["open"])
+    return {"ends": [_bar_end(x["date"], minutes) for x in b], "close": closes,
+            "ema20": ta.ema(closes, 20), "open": day_open}
+
+
+def align_index(dates: list, iv: int, ic: dict | None, prefix: str) -> dict:
+    """Index direction known at each bar's close: last completed 15-minute close above its EMA 20 and
+    above the day's open. None when there is no completed bar today or the index data has a gap."""
+    n = len(dates)
+    out = {f"{prefix}_{k}": [None] * n for k in ("ok", "close", "ema20", "open")}
+    if ic is None:
+        return out
+    for i, d in enumerate(dates):
+        t = d + timedelta(minutes=iv)
+        k = bisect.bisect_right(ic["ends"], t) - 1
+        if k < 0 or ic["ends"][k].date() != t.date() or t - ic["ends"][k] > timedelta(minutes=30):
+            continue
+        c, e, op = ic["close"][k], ic["ema20"][k], ic["open"].get(t.date())
+        out[f"{prefix}_close"][i], out[f"{prefix}_ema20"][i], out[f"{prefix}_open"][i] = c, e, op
+        if e is not None and op is not None:
+            out[f"{prefix}_ok"][i] = c > e and c > op
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Engine
 # ---------------------------------------------------------------------------
 class Engine:
     def __init__(self, data: dict, strategy: Strategy, cfg: Config, start: date | None = None,
-                 end: date | None = None):
+                 end: date | None = None, market: list | None = None, sectors: dict | None = None):
         if not data:
             raise IntradayError("no data")
         self.cfg, self.strategy = cfg, strategy
@@ -407,6 +753,19 @@ class Engine:
         self.iv = next(iter(ivs.values()))
         self.start, self.end = start, end
         self.ind = {s: ta.compute_intraday(data[s]) for s in self.syms}
+        self.has_market = bool(market)
+        mctx = index_context(market, self.iv) if market else None
+        sectors = sectors or {}
+        self.sector_syms = {s for s in self.syms if sectors.get(s)}
+        sec_cache: dict = {}
+        for s in self.syms:
+            ind = self.ind[s]
+            ind.update(context15(data[s], self.iv))
+            ind.update(align_index(ind["date"], self.iv, mctx, "mkt"))
+            srows = sectors.get(s)
+            if srows and id(srows) not in sec_cache:
+                sec_cache[id(srows)] = index_context(srows, self.iv)
+            ind.update(align_index(ind["date"], self.iv, sec_cache.get(id(srows)) if srows else None, "sec"))
         self.day0 = {}
         for s in self.syms:
             starts, first = [], 0
@@ -418,6 +777,22 @@ class Engine:
             self.day0[s] = starts
         self.where = {s: {d: i for i, d in enumerate(self.ind[s]["date"])} for s in self.syms}
         self.ctx = Context(self)
+        self.today = None
+        self._books()
+
+    def _books(self) -> None:
+        self.equity = self.cfg.capital
+        self.pos, self.pending, self.entries = {}, {}, {}
+        self.realised = {"daily-loss": {}, "weekly-loss": {}, "monthly-loss": {}}
+        self.trades, self.skipped, self._skip_keys = [], [], set()
+        self.events = {"filled": 0, "not-triggered": 0, "no-volume": 0, "missing-bar": 0, "gapped-through-stop": 0}
+        self.sessions = set()
+
+    def in_window(self, ts: datetime) -> bool:
+        """Can an order decided on the close of the bar starting at ts work on the next bar?"""
+        nxt, cfg = ts + timedelta(minutes=self.iv), self.cfg
+        return (self.active(ts.date()) and nxt.date() == ts.date()
+                and cfg.no_entries_before <= nxt.time() < cfg.no_entries_after and nxt.time() < cfg.flat_at)
 
     # ---- bookkeeping
     def entries_on(self, d: date, symbol: str | None = None) -> int:
@@ -483,7 +858,8 @@ class Engine:
         self.pos[sym] = {"symbol": sym, "i": i, "ts": ts, "entry": fill, "entry_ref": raw, "qty": o["qty"],
                          "stop": o["stop"], "initial_stop": o["stop"], "target": o["target"], "risk_inr": risk,
                          "kind": o["kind"], "setup": o["setup"], "rr_planned": o["rr"],
-                         "equity_before": self.equity, "signal": o["signal"], "exit_next": False}
+                         "equity_before": self.equity, "signal": o["signal"], "info": o.get("info") or {},
+                         "exit_next": False}
 
     def close_position(self, sym: str, i: int, raw: float, reason: str) -> None:
         cfg, p = self.cfg, self.pos.pop(sym)
@@ -506,7 +882,7 @@ class Engine:
             "net_pnl": net, "risk_inr": p["risk_inr"], "r_multiple": net / p["risk_inr"] if p["risk_inr"] > 0 else None,
             "rr_planned": p["rr_planned"], "equity_before": p["equity_before"],
             "return_pct": net / p["equity_before"] * 100 if p["equity_before"] > 0 else None,
-            "outcome": bt.outcome(net), "signal": p["signal"],
+            "outcome": bt.outcome(net), "signal": p["signal"], "info": p["info"],
         })
 
     def last_of_session(self, sym: str, i: int) -> bool:
@@ -568,14 +944,9 @@ class Engine:
 
     # ---- main loop
     def run(self) -> dict:
-        cfg, iv = self.cfg, self.iv
+        iv = self.iv
         self.strategy.reset(iv)
-        self.equity = cfg.capital
-        self.pos, self.pending, self.entries = {}, {}, {}
-        self.realised = {"daily-loss": {}, "weekly-loss": {}, "monthly-loss": {}}
-        self.trades, self.skipped, self._skip_keys = [], [], set()
-        self.events = {"filled": 0, "not-triggered": 0, "no-volume": 0, "missing-bar": 0, "gapped-through-stop": 0}
-        self.sessions = set()
+        self._books()
         timeline = sorted({d for s in self.syms for d in self.ind[s]["date"]})
         step = timedelta(minutes=iv)
         for ts in timeline:
@@ -594,18 +965,20 @@ class Engine:
                     self.manage_bar(s, i)
             # B) decisions on this bar's close
             nxt = ts + step
-            window = (self.active(self.today) and nxt.date() == self.today
-                      and cfg.no_entries_before <= nxt.time() < cfg.no_entries_after and nxt.time() < cfg.flat_at)
+            window = self.in_window(ts)
             signals = []
             for s, i in here:
                 v = View(self.ind[s], i, self.day0[s][i], s, iv)
+                self.strategy.observe(s, v, self.ctx)
                 if s in self.pos:
                     self.apply_manage(s, v)
                     continue
                 if not window or s in self.pending:
                     continue
                 sig = self.strategy.on_bar(s, v, self.ctx)
-                if sig:
+                if sig and sig.get("blocked"):
+                    self.skip(s, ts, sig["blocked"], sig.get("blocked_detail", ""))
+                elif sig:
                     signals.append((s, i, v, sig))
             signals.sort(key=lambda x: (-(x[3].get("score") or 0.0), x[0]))
             for s, i, v, sig in signals:
@@ -647,7 +1020,29 @@ class Engine:
         self.pending[s] = {"kind": kind, "level": sig.get("level"), "stop": float(sig["stop"]),
                            "target": float(sig["target"]), "qty": plan["qty"], "risk_inr": plan["risk_inr"],
                            "est_entry": plan["est_entry"], "rr": plan["rr"], "due": due,
-                           "setup": sig.get("setup") or self.strategy.name, "signal": signal}
+                           "setup": sig.get("setup") or self.strategy.name, "signal": signal,
+                           "info": sig.get("info") or {}}
+
+    def snapshot(self, sym: str) -> dict:
+        """Replay one symbol's bars through the strategy and report its state on the LAST bar,
+        with the order it would place now. Used by the scanner, so it and the backtest agree."""
+        self.strategy.reset(self.iv)
+        self._books()
+        ind = self.ind[sym]
+        v = None
+        for i in range(len(ind["date"])):
+            self.today = ind["date"][i].date()
+            v = View(ind, i, self.day0[sym][i], sym, self.iv)
+            self.strategy.observe(sym, v, self.ctx)
+        if v is None:
+            return {"state": {"phase": "no-data"}, "signal": None, "plan": None, "window_open": False}
+        sig = self.strategy.on_bar(sym, v, self.ctx)
+        plan = None
+        if sig and not sig.get("blocked"):
+            ref = sig["level"] if sig.get("kind") == "stop" else v("close")
+            plan = self.size(ref, sig["stop"], sig["target"], self.cfg.max_exposure)
+        return {"state": self.strategy.state(sym), "signal": sig, "plan": plan, "window_open": self.in_window(v.ts),
+                "next_bar": v.closes_at, "view": v}
 
     def result(self) -> dict:
         return {"trades": self.trades, "skipped": self.skipped, "events": self.events,
@@ -656,8 +1051,10 @@ class Engine:
 
 
 def run(data: dict, strategy: Strategy, cfg: Config | None = None, start: date | None = None,
-        end: date | None = None) -> dict:
-    return Engine(data, strategy, cfg or Config(), start, end).run()
+        end: date | None = None, market: list | None = None, sectors: dict | None = None) -> dict:
+    res = Engine(data, strategy, cfg or Config(), start, end, market, sectors).run()
+    res["has_market"], res["sector_symbols"] = bool(market), sorted(s for s in data if (sectors or {}).get(s))
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -742,7 +1139,28 @@ def split_report(trades: list, sessions: list, parts: list) -> list:
     return out
 
 
-def gates(m: dict, cfg: Config, min_trades: int) -> list:
+def baseline(data: dict, cfg: Config, seeds: int = 20, start=None, end=None, market=None, sectors=None) -> list:
+    """Expectancy (R after costs) of the random baseline over `seeds` seeds, same data and rules."""
+    out = []
+    for k in range(seeds):
+        res = run(data, make_strategy("random", {"seed": k + 1}), cfg, start, end, market, sectors)
+        out.append(bt.trade_stats(res["trades"])["expectancy_r"])
+    return out
+
+
+def baseline_gate(er, sample: list) -> dict:
+    vals = sorted(x for x in sample if x is not None)
+    if not vals:
+        return {"gate": "beats-random", "status": "NOT RUN",
+                "detail": "rerun with --baseline 20 to compare with random entries under the same rules"}
+    p90 = bt.percentile(vals, 90)
+    rank = sum(1 for x in vals if er is not None and x < er) / len(vals) * 100
+    return {"gate": "beats-random", "status": "PASS" if er is not None and er > p90 else "FAIL",
+            "detail": f"expectancy {'n/a' if er is None else f'{er:+.2f}R'} vs random 90th percentile {p90:+.2f}R "
+                      f"({len(vals)} seeds); beats {rank:.0f}% of them"}
+
+
+def gates(m: dict, cfg: Config, min_trades: int, base: list | None = None) -> list:
     dd_cap = cfg.monthly_loss or 1500.0
     pf, er = m.get("profit_factor"), m.get("expectancy_r")
     rows = [
@@ -753,11 +1171,13 @@ def gates(m: dict, cfg: Config, min_trades: int) -> list:
         ("drawdown", m["max_drawdown_inr"] <= dd_cap + EPS,
          f"max drawdown ₹{m['max_drawdown_inr']:,.0f} (limit ₹{dd_cap:,.0f}, the monthly loss limit)"),
     ]
-    return [{"gate": g, "status": "PASS" if ok else "FAIL", "detail": d} for g, ok, d in rows]
+    out = [{"gate": g, "status": "PASS" if ok else "FAIL", "detail": d} for g, ok, d in rows]
+    out.append(baseline_gate(m.get("expectancy_r"), base or []))
+    return out
 
 
 def report(res: dict, strategy: Strategy, cfg: Config, split=None, sims: int = 1000, seed: int = 42,
-           mc_method: str = "shuffle", min_trades: int = 30) -> dict:
+           mc_method: str = "shuffle", min_trades: int = 30, base: list | None = None) -> dict:
     trades = res["trades"]
     m = bt.trade_stats(trades)
     values = [cfg.capital]
@@ -779,15 +1199,22 @@ def report(res: dict, strategy: Strategy, cfg: Config, split=None, sims: int = 1
            "config": cfg.describe(), "symbols": res["symbols"], "interval_min": res["interval_min"],
            "from": res["sessions"][0] if res["sessions"] else None,
            "to": res["sessions"][-1] if res["sessions"] else None,
-           "metrics": m, "gates": gates(m, cfg, min_trades),
+           "metrics": m, "gates": gates(m, cfg, min_trades, base), "baseline": base,
            "by_time": breakdown(trades, lambda t: time_bucket(t["entry_ts"].time()), TIME_BUCKETS),
            "by_symbol": breakdown(trades, lambda t: t["symbol"]),
            "by_month": breakdown(trades, lambda t: t["entry_ts"].strftime("%Y-%m")),
            "split": split_report(trades, res["sessions"], split) if split else None,
            "orders": res["events"], "skipped_counts": skipped_counts,
            "monte_carlo": None, "notes": [SURVIVORSHIP, NOT_PROOF]}
-    if not strategy.candidate:
-        out["notes"].insert(0, NOT_A_CANDIDATE)
+    out["notes"].insert(0, HYPOTHESIS if strategy.candidate else NOT_A_CANDIDATE)
+    if strategy.p.get("market") and not res.get("has_market"):
+        out["notes"].append("NIFTY filter NOT applied: no --market-csv and no 'NIFTY 50-5minute.csv' in --dir.")
+    if strategy.p.get("sector"):
+        miss = [x for x in res["symbols"] if x not in res.get("sector_symbols", [])]
+        if miss:
+            out["notes"].append(f"Sector filter NOT applied for {len(miss)} symbol(s) without a sector index "
+                                f"(--watchlist sector column plus its index file): {', '.join(miss[:8])}"
+                                + (" ..." if len(miss) > 8 else ""))
     rets = [t["net_pnl"] / t["equity_before"] for t in trades if t["equity_before"] > 0]
     if len(rets) >= 5:
         mc = bt.monte_carlo(rets, cfg.capital, sims=sims, seed=seed, method=mc_method)
@@ -796,6 +1223,122 @@ def report(res: dict, strategy: Strategy, cfg: Config, split=None, sims: int = 1
     else:
         out["notes"].append(f"Monte Carlo skipped: {len(rets)} trade(s), it needs at least 5.")
     return out
+
+
+MAX_CELLS = 64
+
+
+def parse_grid(items) -> dict:
+    grid = {}
+    for it in items or []:
+        if "=" not in it:
+            raise IntradayError(f"--grid needs key=v1,v2,..., got {it!r}")
+        k, vals = it.split("=", 1)
+        try:
+            grid[k.strip()] = [float(x) for x in vals.split(",") if x.strip()]
+        except ValueError:
+            raise IntradayError(f"--grid {it!r}: values must be numbers") from None
+        if not grid[k.strip()]:
+            raise IntradayError(f"--grid {it!r}: no values")
+    if not grid:
+        raise IntradayError("give --grid key=v1,v2 ...")
+    return grid
+
+
+def session_dates(data: dict) -> list:
+    return sorted({r["date"].date() for rows in data.values() for r in rows})
+
+
+def cut(rows, last: date):
+    return [r for r in rows if r["date"].date() <= last] if rows else rows
+
+
+def cut_all(data: dict, market, sectors, last: date) -> tuple:
+    cache: dict = {}
+    sec = {}
+    for k, rows in (sectors or {}).items():
+        if id(rows) not in cache:
+            cache[id(rows)] = cut(rows, last)
+        sec[k] = cache[id(rows)]
+    return {k: cut(v, last) for k, v in data.items()}, cut(market, last), sec
+
+
+def sweep(data: dict, name: str, base: dict, grid: dict, cfg: Config, split=(60, 20, 20),
+          metric: str = "expectancy_r", min_trades: int = 30, reveal_oos: bool = False,
+          market=None, sectors=None) -> dict:
+    """Score every grid cell on IN-SAMPLE data only (later bars are cut off, not just ignored), pick
+    the best eligible cell, then run it once on validation; out-of-sample only with reveal_oos."""
+    if len(split) != 3:
+        raise IntradayError("sweep needs a 3-part --split such as 60/20/20")
+    keys = list(grid)
+    combos = list(itertools.product(*(grid[k] for k in keys)))
+    if len(combos) > MAX_CELLS:
+        raise IntradayError(f"{len(combos)} grid cells; keep it to {MAX_CELLS} or fewer (each extra cell is "
+                            "another lottery ticket)")
+    days = session_dates(data)
+    seg = split_report([], days, list(split))
+    if len(seg) != 3:
+        raise IntradayError("not enough sessions to split")
+    (is_seg, val_seg, oos_seg) = seg
+    is_data, is_mkt, is_sec = cut_all(data, market, sectors, is_seg["to"])
+    cells = []
+    for combo in combos:
+        params = dict(base)
+        params.update(dict(zip(keys, combo)))
+        strat = make_strategy(name, params)
+        res = run(is_data, strat, cfg, None, None, is_mkt, is_sec)
+        st = bt.trade_stats(res["trades"])
+        cells.append({"params": dict(zip(keys, combo)), "idx": tuple(grid[k].index(v) for k, v in zip(keys, combo)),
+                      "valid": True, "score": st.get(metric), "trades": st["trades"],
+                      "total_return_pct": st["net_pnl"] / cfg.capital * 100,
+                      "stats": {k: st[k] for k in ("trades", "win_rate_pct", "net_pnl", "expectancy_r", "profit_factor")}})
+    rob = bt.robustness(cells, metric, min_trades)
+    out = {"strategy": name, "metric": metric, "grid": grid, "base": base, "cells": cells, "robustness": rob,
+           "in_sample": is_seg, "validation": None, "out_of_sample": None, "chosen": None,
+           "oos_period": {"from": oos_seg["from"], "to": oos_seg["to"], "sessions": oos_seg["sessions"]}}
+    if rob["best"] is None:
+        return out
+    chosen = dict(base)
+    chosen.update(rob["best"]["params"])
+    out["chosen"] = chosen
+    v_data, v_mkt, v_sec = cut_all(data, market, sectors, val_seg["to"])
+    vres = run(v_data, make_strategy(name, chosen), cfg, val_seg["from"], None, v_mkt, v_sec)
+    out["validation"] = dict(val_seg, **group_stats(vres["trades"]))
+    if reveal_oos:
+        ores = run(data, make_strategy(name, chosen), cfg, oos_seg["from"], None, market, sectors)
+        out["out_of_sample"] = dict(oos_seg, **group_stats(ores["trades"]))
+    return out
+
+
+def print_sweep(r: dict, top: int = 10) -> None:
+    rob, isg = r["robustness"], r["in_sample"]
+    print(f"SWEEP: {r['strategy']} | {len(r['cells'])} cells | metric {r['metric']} | in-sample "
+          f"{isg['from']} to {isg['to']} ({isg['sessions']} sessions)")
+    print(f"Grid: " + "  ".join(f"{k}={','.join(f'{v:g}' for v in vals)}" for k, vals in r["grid"].items()))
+    ranked = sorted(r["cells"], key=lambda c: (c["score"] is None, -(c["score"] or 0)))
+    print(f"\nTop {min(top, len(ranked))} in-sample cells")
+    for c in ranked[:top]:
+        st = c["stats"]
+        print(f"  {' '.join(f'{k}={v:g}' for k, v in c['params'].items()):<40} {_f(c['score'], '{:+.3f}'):>8}  "
+              f"{st['trades']:>4} trades  net ₹{st['net_pnl']:>8,.0f}  PF {_f(st['profit_factor'])}"
+              + (f"  (under {rob['min_trades']} trades: not eligible)" if st["trades"] < rob["min_trades"] else ""))
+    print(f"\nRobustness: {rob['verdict']}")
+    if rob["best"]:
+        print(f"  best {rob['best']['params']} | neighbour median {_f(rob['neighbour_median'], '{:+.3f}')} | "
+              f"{_f(rob['profitable_cells_pct'], '{:.0f}%')} of cells net positive")
+    v = r["validation"]
+    if v:
+        print(f"\nValidation {v['from']} to {v['to']} ({v['sessions']} sessions), chosen cell: {v['trades']} trades, "
+              f"net ₹{v['net_pnl']:,.0f}, {_f(v['expectancy_r'], '{:+.2f}R')}, PF {_f(v['profit_factor'])}")
+    o = r["out_of_sample"]
+    if o:
+        print(f"Out-of-sample {o['from']} to {o['to']}: {o['trades']} trades, net ₹{o['net_pnl']:,.0f}, "
+              f"{_f(o['expectancy_r'], '{:+.2f}R')}, PF {_f(o['profit_factor'])}")
+        print("  You have now seen the out-of-sample result. Changing rules after this turns it into in-sample data.")
+    else:
+        op = r["oos_period"]
+        print(f"Out-of-sample {op['from']} to {op['to']} is HIDDEN. Add --reveal-oos once, when you have finished choosing.")
+    print(f"\nNote: {NOT_PROOF}\n\n_Educational analysis, not investment advice._")
 
 
 def trade_row(t: dict) -> dict:
@@ -810,7 +1353,8 @@ def trade_row(t: dict) -> dict:
             "slippage": r2(t["slippage"]), "risk_inr": r2(t["risk_inr"]), "r_multiple": r2(t["r_multiple"], 4),
             "return_pct": r2(t["return_pct"], 6), "rr_planned": r2(t["rr_planned"], 3),
             "signal_close": r2(sig.get("close"), 4), "signal_vwap": r2(sig.get("vwap"), 4),
-            "signal_rvol": r2(sig.get("rvol"), 3), "signal_atr": r2(sig.get("atr"), 4)}
+            "signal_rvol": r2(sig.get("rvol"), 3), "signal_atr": r2(sig.get("atr"), 4),
+            "notes": "; ".join(f"{k}={v}" for k, v in (t.get("info") or {}).items())}
 
 
 def write_rows(path: str, rows: list, cols: list | None = None) -> None:
@@ -909,18 +1453,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="intraday.py", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("strategies", help="list reference strategies").add_argument("--json", action="store_true")
-    p = sub.add_parser("run", help="backtest a strategy on intraday CSVs")
-    d = p.add_argument_group("data")
+    sub.add_parser("strategies", help="list strategies").add_argument("--json", action="store_true")
+
+    common = argparse.ArgumentParser(add_help=False)
+    d = common.add_argument_group("data")
     d.add_argument("--csv", nargs="+", help="intraday CSV files (symbol = file name, e.g. INFY-5minute.csv)")
     d.add_argument("--dir", help="folder of intraday CSVs, e.g. the kite_data.py history folder")
+    d.add_argument("--watchlist", help="CSV with symbol and sector (index name) columns; limits the symbols")
     d.add_argument("--symbols", nargs="+", help="only these symbols from --dir / --csv")
+    d.add_argument("--market-csv", help="NIFTY 50 5-minute CSV (default: 'NIFTY 50-5minute.csv' in --dir)")
+    d.add_argument("--sector-dir", help="folder with sector index CSVs such as 'NIFTY IT-5minute.csv' (default --dir)")
     d.add_argument("--start", help="first session to trade (YYYY-MM-DD); earlier bars still warm up indicators")
     d.add_argument("--end", help="last session to trade (YYYY-MM-DD)")
-    s = p.add_argument_group("strategy")
-    s.add_argument("--strategy", required=True, choices=sorted(STRATEGIES))
-    s.add_argument("--params", nargs="*", default=[], help="key=value overrides, e.g. target_r=3")
-    r = p.add_argument_group("pilot rules (defaults = the ₹25,000 pilot)")
+    st = common.add_argument_group("strategy")
+    st.add_argument("--strategy", required=True, choices=sorted(STRATEGIES))
+    st.add_argument("--params", nargs="*", default=[], help="key=value overrides, e.g. target_r=3")
+    r = common.add_argument_group("pilot rules (defaults = the ₹25,000 pilot)")
     r.add_argument("--capital", type=float, default=25_000.0)
     r.add_argument("--risk-amt", type=float, default=100.0, help="₹ risk per trade, costs included")
     r.add_argument("--max-exposure", type=float, help="₹ cap on position value (default: capital)")
@@ -933,19 +1481,28 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-entries-before", default="09:30")
     r.add_argument("--no-entries-after", default="14:45")
     r.add_argument("--flat-at", default="15:15")
-    x = p.add_argument_group("execution and costs")
+    x = common.add_argument_group("execution and costs")
     x.add_argument("--slippage-bps", type=float, default=5.0, help="per fill (default 5 = 0.05%%)")
     x.add_argument("--broker", default="zerodha")
+    common.add_argument("--split", default="60/20/20", help="in-sample/validation/out-of-sample %% by date, or off")
+    common.add_argument("--min-trades", type=int, default=30, help="trades needed before results mean anything")
+    common.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("run", parents=[common], help="backtest a strategy on intraday CSVs")
     o = p.add_argument_group("report")
-    o.add_argument("--split", default="60/20/20", help="in-sample/validation/out-of-sample %% by date, or off")
-    o.add_argument("--min-trades", type=int, default=30, help="trades needed before the gates mean anything")
+    o.add_argument("--baseline", type=int, default=0, metavar="SEEDS",
+                   help="also run the random baseline with this many seeds (20 is a good start)")
     o.add_argument("--sims", type=int, default=1000, help="Monte Carlo runs")
     o.add_argument("--seed", type=int, default=42, help="Monte Carlo seed")
     o.add_argument("--mc-method", choices=("shuffle", "bootstrap"), default="shuffle")
     o.add_argument("--trades-csv", help="write trades (journal-compatible columns)")
-    o.add_argument("--skipped-csv", help="write skipped signals with the reason")
+    o.add_argument("--skipped-csv", help="write skipped signals and blocked setups with the reason")
     o.add_argument("--show", type=int, default=10, help="trades to print")
-    o.add_argument("--json", action="store_true")
+    w = sub.add_parser("sweep", parents=[common], help="score a small parameter grid on in-sample data only")
+    w.add_argument("--grid", nargs="+", required=True, help="key=v1,v2,... (at most 64 cells in all)")
+    w.add_argument("--metric", default="expectancy_r", choices=("expectancy_r", "net_pnl", "profit_factor"))
+    w.add_argument("--reveal-oos", action="store_true", help="also show the out-of-sample result (do this once)")
+    w.add_argument("--top", type=int, default=10)
     return ap
 
 
@@ -955,6 +1512,14 @@ def config_from_args(a) -> Config:
                   daily_loss=a.daily_loss, weekly_loss=a.weekly_loss, monthly_loss=a.monthly_loss,
                   no_entries_before=a.no_entries_before, no_entries_after=a.no_entries_after,
                   flat_at=a.flat_at, slippage_bps=a.slippage_bps, broker=a.broker)
+
+
+def inputs_from_args(a) -> tuple:
+    watch = load_watchlist(a.watchlist) if a.watchlist else None
+    symbols = a.symbols or ([w["symbol"] for w in watch] if watch else None)
+    data, notes = load_inputs(a.csv, a.dir, symbols)
+    market, sectors, n2 = load_context(sorted(data), watch, a.market_csv, a.sector_dir, a.dir)
+    return data, market, sectors, notes + n2
 
 
 def main(argv=None) -> int:
@@ -967,19 +1532,37 @@ def main(argv=None) -> int:
                 bt.emit(out)
             else:
                 for n, s in out.items():
-                    print(f"{n}: {s['summary']}")
+                    print(f"{n}{' (hypothesis)' if s['candidate'] else ' (reference only)'}: {s['summary']}")
                     for k, v in s["params"].items():
                         print(f"    {k}={v:g}  {s['help'].get(k, '')}")
-                print(f"\n{NOT_A_CANDIDATE}")
+                    print()
+                print(NOT_A_CANDIDATE)
             return 0
         cfg = config_from_args(a)
         strat = make_strategy(a.strategy, a.params)
         split = parse_split(a.split)
         if a.min_trades < 1:
             raise IntradayError("--min-trades must be at least 1")
-        data, notes = load_inputs(a.csv, a.dir, a.symbols)
-        res = run(data, strat, cfg, _day(a.start, "--start"), _day(a.end, "--end"))
-        rep = report(res, strat, cfg, split, a.sims, a.seed, a.mc_method, a.min_trades)
+        data, market, sectors, notes = inputs_from_args(a)
+        start, end = _day(a.start, "--start"), _day(a.end, "--end")
+        if a.cmd == "sweep":
+            if start or end:
+                raise IntradayError("sweep splits the whole file by date: drop --start/--end")
+            res = sweep(data, a.strategy, strat.p, parse_grid(a.grid), cfg, split or (60, 20, 20), a.metric,
+                        a.min_trades, a.reveal_oos, market, sectors)
+            res["data_notes"] = notes
+            if a.json:
+                bt.emit({k: v for k, v in res.items()})
+            else:
+                print_sweep(res, a.top)
+                for n in notes:
+                    print(f"Note: {n}")
+            return 0
+        if a.baseline < 0 or a.baseline > 200:
+            raise IntradayError("--baseline must be between 0 and 200 seeds")
+        res = run(data, strat, cfg, start, end, market, sectors)
+        base = baseline(data, cfg, a.baseline, start, end, market, sectors) if a.baseline else None
+        rep = report(res, strat, cfg, split, a.sims, a.seed, a.mc_method, a.min_trades, base)
         rep["data_notes"] = notes
         if a.trades_csv:
             write_rows(a.trades_csv, [trade_row(t) for t in res["trades"]], TRADE_COLS)

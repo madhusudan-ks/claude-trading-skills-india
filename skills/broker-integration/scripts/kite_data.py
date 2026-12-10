@@ -48,6 +48,7 @@ INTERVAL_MIN = {"minute": 1, "3minute": 3, "5minute": 5, "10minute": 10, "15minu
                 "30minute": 30, "60minute": 60, "day": None}
 MIN_GAP_S = 0.35            # Kite allows about 3 historical requests a second
 RETRIES = 3
+QUOTE_MAX = 500
 
 
 def _sibling(skill: str, script: str):
@@ -163,7 +164,7 @@ class KiteClient:
 
     def request(self, method: str, path: str, params: dict | None = None, form: dict | None = None,
                 raw: bool = False):
-        url = API_ROOT + path + (("?" + urllib.parse.urlencode(params)) if params else "")
+        url = API_ROOT + path + (("?" + urllib.parse.urlencode(params, doseq=True)) if params else "")
         body = urllib.parse.urlencode(form).encode() if form else None
         for attempt in range(RETRIES + 1):
             self._throttle()
@@ -220,6 +221,15 @@ class KiteClient:
             "continuous": 0, "oi": 0})
         return (data or {}).get("candles") or []
 
+    def quote(self, instruments: list) -> dict:
+        """Full market quotes (last price, 5-level depth) for up to 500 'NSE:SYMBOL' names. Read-only."""
+        names = list(dict.fromkeys(instruments))
+        if not names:
+            return {}
+        if len(names) > QUOTE_MAX:
+            raise KiteError(f"at most {QUOTE_MAX} instruments per quote call; got {len(names)}")
+        return self.request("GET", "/quote", params={"i": names}) or {}
+
 
 def _kite_message(e: urllib.error.HTTPError) -> str:
     try:
@@ -229,6 +239,19 @@ def _kite_message(e: urllib.error.HTTPError) -> str:
         return str(e.reason)
     finally:
         e.close()
+
+
+def spread(q: dict | None) -> dict:
+    """Best bid/ask and the spread as % of the mid from one quote. An empty side (price 0) = unknown."""
+    depth = (q or {}).get("depth") or {}
+    bid = next((float(x["price"]) for x in depth.get("buy") or [] if x.get("price")), None)
+    ask = next((float(x["price"]) for x in depth.get("sell") or [] if x.get("price")), None)
+    ts = (q or {}).get("timestamp")
+    out = {"bid": bid, "ask": ask, "last_price": (q or {}).get("last_price"), "spread_pct": None,
+           "timestamp": ta.parse_ts(ts) if ts else None}
+    if bid and ask and ask >= bid:
+        out["spread_pct"] = (ask - bid) / ((ask + bid) / 2) * 100
+    return out
 
 
 # --------------------------------------------------------------------------- instruments
@@ -406,6 +429,10 @@ def main(argv=None) -> int:
     hist.add_argument("--chunk-days", type=int, help="days per request (default: the interval's limit - 1)")
     hist.add_argument("--out", help="CSV path (default KITE_DATA_DIR/SYMBOL-INTERVAL.csv)")
     sub.choices["depth"].add_argument("--max-years", type=int, default=10)
+    q = sub.add_parser("quote", help="best bid/ask and spread (read-only market quote)")
+    q.add_argument("symbols", nargs="+")
+    q.add_argument("--exchange", default="NSE")
+    q.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
 
     try:
@@ -440,6 +467,22 @@ def main(argv=None) -> int:
                       f"{row.get('instrument_type', '')}, tick {row.get('tick_size', '')})")
             return 0
 
+        if a.cmd == "quote":
+            client, _ = _client()
+            names = [f"{a.exchange}:{x.strip().upper()}" for x in a.symbols]
+            data = client.quote(names)
+            out = {n: spread(data.get(n)) for n in names}
+            if a.json:
+                print(json.dumps(out, indent=2, default=str))
+            else:
+                for n, r in out.items():
+                    if r["bid"] is None and r["ask"] is None and n not in data:
+                        print(f"{n}: no quote returned")
+                        continue
+                    sp = "n/a" if r["spread_pct"] is None else f"{r['spread_pct']:.3f}%"
+                    print(f"{n}: last {r['last_price']} bid {r['bid']} ask {r['ask']} spread {sp} "
+                          f"(exchange time {r['timestamp']})")
+            return 0
         client, _ = _client()
         token, row = find_token(instruments(client, a.exchange), a.symbol, a.exchange)
         if a.cmd == "history":

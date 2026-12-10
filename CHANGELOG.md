@@ -32,6 +32,24 @@ Opt-in personal rules for a small intraday account. Defaults are unchanged.
   - Strategies see a guarded view that refuses later bars. Tests check that scrambling later bars
     leaves earlier trades unchanged.
   - `orb` and `random` are reference strategies only. `backtest.py` is unchanged.
+- `backtest-lab` `intraday.py`: the `vwap-retest` hypothesis.
+  - The levels are previous-day high, opening-range high and intraday swing high.
+  - A breakout needs a close above the level, above VWAP, with 9 EMA over 20 EMA and RVOL. Then
+    come a retest and a green confirmation candle, and a buy-stop with a structural stop.
+  - Filters cover the 15-minute context and NIFTY and sector direction, aligned so that only
+    completed bars count. Filtered setups are logged with their reason.
+  - New `sweep` command: it scores on in-sample data only, checks validation once and keeps
+    out-of-sample data hidden until `--reveal-oos`.
+  - `--baseline N` adds a beats-random gate. `--watchlist`, `--market-csv` and `--sector-dir` are
+    new.
+- New skill `intraday-scanner` (`scan.py`).
+  - A ranked shortlist with every feature shown and timestamped data.
+  - Stale or forming data is excluded, and NIFTY or sector "not checked" holds a setup back.
+  - The setup state comes from the backtest's own rules. A READY plan shows the buy-stop, stop,
+    target, quantity and R:R after costs.
+  - An optional read-only Kite refresh fetches today's bars and quotes.
+- `broker-integration` `kite_data.py`: a read-only `quote` command that reads the bid-ask spread
+  from market depth.
 
 ## 1.3.0 — 2026-11-13
 

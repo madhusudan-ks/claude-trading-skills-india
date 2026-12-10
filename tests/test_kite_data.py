@@ -46,6 +46,11 @@ def http_error(url, code, obj):
     return urllib.error.HTTPError(url, code, "err", {}, io.BytesIO(json.dumps(obj).encode()))
 
 
+QUOTE = {"instrument_token": 408065, "timestamp": "2026-12-10 10:36:01", "last_price": 1500.5,
+         "depth": {"buy": [{"price": 1500.4, "quantity": 120, "orders": 3}] + [{"price": 0, "quantity": 0, "orders": 0}] * 4,
+                   "sell": [{"price": 1500.6, "quantity": 80, "orders": 2}] + [{"price": 0, "quantity": 0, "orders": 0}] * 4}}
+
+
 class FakeKite:
     """Serves 5-minute candles from `rows`, refuses ranges over `limit` days, logs every request."""
 
@@ -57,7 +62,7 @@ class FakeKite:
         u = urllib.parse.urlparse(req.full_url)
         q = dict(urllib.parse.parse_qsl(u.query))
         form = dict(urllib.parse.parse_qsl(req.data.decode())) if req.data else {}
-        self.log.append({"method": req.get_method(), "path": u.path, "query": q, "form": form,
+        self.log.append({"method": req.get_method(), "path": u.path, "query": q, "query_raw": u.query, "form": form,
                          "headers": {k.lower(): v for k, v in req.header_items()}})
         if self.fail:
             code, obj = self.fail.pop(0)
@@ -77,6 +82,10 @@ class FakeKite:
             return Resp(json.dumps({"status": "success", "data": {"candles": candles}}).encode())
         if u.path.startswith("/instruments/"):
             return Resp(INSTRUMENTS.encode())
+        if u.path == "/quote":
+            names = urllib.parse.parse_qs(u.query).get("i", [])
+            data = {n: QUOTE for n in names if n != "NSE:NOPE"}
+            return Resp(json.dumps({"status": "success", "data": data}).encode())
         raise AssertionError(f"unexpected path {u.path}")
 
 
@@ -260,10 +269,26 @@ class TestSecretsAndSafety(unittest.TestCase):
         code, out, _ = self.run_cli(["history", "INFY", "--to", str(last), "--json"], env, fake)  # update run
         self.assertEqual(json.loads(out)["bars"], len(rows))                                  # no duplicates
 
+    def test_quote_and_spread(self):
+        fake = FakeKite()
+        data = client(fake).quote(["NSE:INFY", "NSE:TCS", "NSE:INFY", "NSE:NOPE"])
+        self.assertEqual(fake.log[-1]["path"], "/quote")
+        self.assertIn("i=NSE%3AINFY&i=NSE%3ATCS&i=NSE%3ANOPE", fake.log[-1]["query_raw"])
+        self.assertEqual(sorted(data), ["NSE:INFY", "NSE:TCS"])
+        sp = kd.spread(data["NSE:INFY"])
+        self.assertEqual((sp["bid"], sp["ask"]), (1500.4, 1500.6))
+        self.assertAlmostEqual(sp["spread_pct"], 0.2 / 1500.5 * 100)
+        self.assertEqual(sp["timestamp"], datetime(2026, 12, 10, 10, 36, 1))
+        empty = {"depth": {"buy": [{"price": 0}], "sell": [{"price": 1500.6}]}}
+        self.assertIsNone(kd.spread(empty)["spread_pct"])
+        self.assertIsNone(kd.spread(None)["spread_pct"])
+        with self.assertRaises(kd.KiteError):
+            client(FakeKite()).quote([f"NSE:S{k}" for k in range(501)])
+
     def test_no_order_endpoints(self):
         src = (ROOT / "skills/broker-integration/scripts/kite_data.py").read_text(encoding="utf-8")
         paths = set(re.findall(r'self\.request\("(?:GET|POST)", f?"([^"]+)"', src))
-        allowed = ("/session/token", "/user/profile", "/instruments/")
+        allowed = ("/session/token", "/user/profile", "/instruments/", "/quote")
         self.assertTrue(paths and all(p.startswith(allowed) for p in paths), paths)
         for banned in ("/orders", "/gtt", "/portfolio", "DELETE", "PUT"):
             self.assertNotIn(banned, src)

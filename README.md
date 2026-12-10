@@ -6,7 +6,7 @@
 
 **Turn Claude into a Dalal Street analyst that gets the maths right.**
 
-35 skills · 22 tested calculators · NSE/BSE · NIFTY F&O · exact STT & charges · Indian tax · Groww / Zerodha / Dhan / Upstox
+36 skills · 22 tested calculators · NSE/BSE · NIFTY F&O · exact STT & charges · Indian tax · Groww / Zerodha / Dhan / Upstox
 
 [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white)](#quick-start)
 [![Skills](https://img.shields.io/badge/skills-35-2563EB)](#skills)
@@ -140,7 +140,7 @@ Real output from the bundled calculators. The RELIANCE dashboard uses NSE data f
 
 <a id="skills"></a>
 
-## 🧩 The 35 skills
+## 🧩 The 36 skills
 
 | Group | Skill | What it does |
 |---|---|---|
@@ -158,6 +158,7 @@ Real output from the bundled calculators. The RELIANCE dashboard uses NSE data f
 | | `rsi-divergence` | Regular and hidden divergences, found automatically, with trading rules |
 | | `fibonacci-trading` | Auto-swing retracements and trend-based extensions, confluence ladder |
 | | `momentum-scanner` | 4% momentum bursts, episodic-pivot gaps on 3× volume, 1–99 RS rating, circuit and liquidity filters |
+| | `intraday-scanner` | NSE 5-minute watchlist shortlist with VWAP-retest setup states, freshness checks, NIFTY and sector direction |
 | | `exhaustion-reversal` | Parabolic-top score, scale-out plans, F&O-only shorts, washout bottoms, news-reaction failures |
 | | `breakout-planner` | Stage 2 trend template, VCP and flat bases, pivot, GTT breakout plan with circuit-band checks |
 | **Risk** | `position-sizing` | Fixed-fractional with costs, F&O lots, leverage, gap risk, Kelly, journal stats |

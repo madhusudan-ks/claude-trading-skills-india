@@ -109,7 +109,7 @@ month-code plus day format for weeklies.
 
 `scripts/kite_data.py` downloads Kite candles straight from the Kite Connect API for
 `technical-analysis` and backtests. It needs the paid Connect plan. It **has no order endpoints**:
-only login, profile, instruments and historical candles.
+only login, profile, instruments, historical candles and market quotes.
 
 ```bash
 python3 scripts/kite_data.py login-url                     # then log in in the browser
@@ -117,6 +117,8 @@ python3 scripts/kite_data.py session --request-token XXXX  # saves today's token
 python3 scripts/kite_data.py status                        # secrets set? token valid?
 python3 scripts/kite_data.py depth INFY                    # history depth, request limit, data check
 python3 scripts/kite_data.py history INFY --interval 5minute --from 2024-01-01
+python3 scripts/kite_data.py history "NIFTY 50" --interval 5minute   # index files for intraday filters
+python3 scripts/kite_data.py quote INFY TCS                # best bid/ask and spread
 ```
 
 Secrets come only from environment variables: `KITE_API_KEY`, `KITE_API_SECRET` (for `session`), and

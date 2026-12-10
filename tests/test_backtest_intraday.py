@@ -363,7 +363,7 @@ class TestReport(unittest.TestCase):
         self.assertAlmostEqual(m["final_equity"], 25_000 + m["net_pnl"])
         self.assertAlmostEqual(m["final_equity"], res["final_equity"])
         self.assertEqual({g["gate"] for g in rep["gates"]},
-                         {"enough-trades", "positive-expectancy", "profit-factor", "drawdown"})
+                         {"enough-trades", "positive-expectancy", "profit-factor", "drawdown", "beats-random"})
         self.assertEqual(sum(s["sessions"] for s in rep["split"]), m["sessions"])
         self.assertEqual(sum(s["trades"] for s in rep["split"]), m["trades"])
         self.assertEqual(sum(s["trades"] for s in rep["by_time"].values()), m["trades"])

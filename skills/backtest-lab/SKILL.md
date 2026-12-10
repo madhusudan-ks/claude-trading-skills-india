@@ -7,7 +7,7 @@ description: |
   futures-only shorts and an optional STCG/LTCG estimate. Six built-in strategies; CAGR vs
   buy-and-hold, drawdown, Sharpe/Sortino, profit factor, expectancy in ₹ and R; parameter sweeps
   with a plateau-or-spike read, walk-forward and Monte Carlo. backtest.py, stdlib only, offline.
-  intraday.py: long-only 5-minute NSE backtests with the intraday pilot rules.
+  intraday.py: long-only 5-minute NSE backtests (VWAP breakout-retest) with the pilot rules.
 
   Use when the user asks: "backtest this strategy", "would a 20/50 crossover have worked on X",
   "is this edge real or curve-fit", "optimise my parameters", "walk-forward test", "Monte Carlo my
@@ -132,7 +132,44 @@ python3 scripts/intraday.py strategies
 python3 scripts/intraday.py run --dir ~/.kite/data --strategy random --trades-csv t.csv
 python3 scripts/intraday.py run --dir ~/.kite/data --strategy orb --params target_r=3 --split 60/20/20
 python3 scripts/intraday.py run --csv INFY-5minute.csv TCS-5minute.csv --strategy orb --slippage-bps 10
+python3 scripts/intraday.py run --dir ~/.kite/data --watchlist watchlist.csv --strategy vwap-retest --baseline 20
+python3 scripts/intraday.py sweep --dir ~/.kite/data --watchlist watchlist.csv --strategy vwap-retest     --grid rvol_min=1.2,1.5,2 retest_bars=4,6,8
 ```
+
+**`vwap-retest`, the pilot hypothesis.** Each rule is exact, so the backtest and
+`intraday-scanner` read a setup the same way:
+
+- **Levels.** Resistance is the previous-day high, the opening-range high (09:15 + `or_min`) or the
+  latest intraday swing high (a high above `swing_k` bars each side).
+- **Breakout.** A bar starting at 09:30 or later closes above a level by `break_atr` ATRs. The
+  previous close must not already be clear of it, and a wick doesn't count. The breakout bar also
+  needs a close above VWAP, 9 EMA above 20 EMA, and RVOL at least `rvol_min` (1.5).
+- **Retest.** Within `retest_bars` (6) bars, a bar dips to within `retest_tol_atr` (0.25 ATR) of the
+  level without closing more than that below it. A close `fail_atr` (0.5 ATR) under the level
+  cancels the setup.
+- **Confirmation.** A green bar closes in the upper half of its range, above the level and VWAP.
+- **Order.** A buy-stop at that bar's high, for the next bar only. The stop is `stop_atr` (0.1 ATR)
+  under the retest low, and the target is `target_r` (3) times the risk.
+- **Filters.**
+  - The last *completed* 15-minute bar must have 9 EMA above 20 EMA.
+  - NIFTY 50 (`--market-csv`, or `NIFTY 50-5minute.csv` in `--dir`) and the stock's sector index
+    (watchlist `sector` column) must each be above their 15-minute EMA 20 and the day's open.
+  - A confirmed setup that a filter rejects is logged in `--skipped-csv` with the reason.
+  - When the index data is missing, the report says the filter was NOT applied.
+- **Optional variants, off by default.** `vwap_exit=1` exits after a close below VWAP; `be_at_r=1`
+  moves the stop to entry at +1R.
+- **Trade notes.** Each trade's `notes` column records the level, breakout, retest and confirmation
+  times.
+
+**Tuning without fooling yourself.**
+
+- **`sweep`.** It scores at most 64 grid cells on the first 60% of sessions. Data after that is cut
+  off, not just ignored.
+- **Robustness.** It gives the same plateau-or-spike verdict as `backtest.py sweep`.
+- **Validation.** The best cell runs once on the next 20%.
+- **Out-of-sample.** The last 20% stays hidden until `--reveal-oos`. Look once, at the end.
+- **`--baseline 20`.** This runs the random baseline with 20 seeds under the same rules. The
+  `beats-random` gate passes only above their 90th percentile.
 
 - **Decisions and fills.** Bars are stamped by start time. A strategy decides on a bar's close and
   only sees that bar and earlier ones (asking for a later one raises an error). Market orders fill
@@ -183,7 +220,7 @@ python3 scripts/intraday.py run --csv INFY-5minute.csv TCS-5minute.csv --strateg
 
 Limits of `backtest.py`: one symbol and one position at a time (no portfolio rotation), daily or
 weekly bars, no options, no tick rounding. `intraday.py`: long-only cash equities, no tick rounding,
-no partial exits, and no parameter sweeps yet.
+no partial exits, one setup per stock per day, 15-minute context only.
 
 ## Output
 
