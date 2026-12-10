@@ -111,15 +111,38 @@ the parameters.
 |---|---|---|
 | 09:00-09:15 | Kite login, news and corporate actions, update `--exclude` (ASM/GSM, results today) | `kite_data.py login-url`, `session` |
 | 09:15-09:30 | Watch the open. No entries | |
-| 09:30-10:00 | Scan and shortlist | `scan.py --dir ~/.kite/data --watchlist watchlist.csv --refresh --exclude today.txt` |
-| 10:00-12:00 | Main setup window: rescan after each 5-minute close | same scan; READY → breaker, gate, then place by hand |
+| 09:30-10:00 | Scan, shortlist and log setups | `scan.py --dir ~/.kite/data --watchlist watchlist.csv --refresh --log --exclude today.txt` |
+| 10:00-12:00 | Main setup window: rescan after each 5-minute close | same scan; READY → `paper.py take` (runs the gate), or `paper.py skip --reason` |
 | 12:00-13:30 | Be selective; skip marginal setups | |
 | 13:30-14:45 | Second setup window | |
 | 14:45 on | No new entries | |
-| By 15:15 | Close open positions by hand and confirm flat | |
-| After close | Journal every trade and every READY setup you skipped, review | `discipline.py review journal.csv` |
+| By 15:15 | Close open positions by hand and confirm flat | `paper.py close …`, then `paper.py status` |
+| After close | Decide every setup still undecided, review | `paper.py status`, `paper.py report --bars-dir ~/.kite/data` |
+
+## Paper trading
+
+Paper-trade until `paper.py report` shows **PILOT READINESS** passing: 20+ sessions, 30+ valid
+setups, 50+ paper trades, positive expectancy, profit factor above 1.3, drawdown within ₹1,500 and
+rule adherence of at least 90%.
+
+- **Paper fills.** Record the price you would have got, read from the screen when the buy-stop
+  triggers, not the price you hoped for.
+- **What counts as a session.** A day you scanned with `--log` counts, even with no setup. Sitting
+  out a bad day is part of the test.
+- **Skipped setups matter.** `report --bars-dir` shows what each skipped setup would have done. If
+  skips often turn out to be winners, the problem is hesitation, not the strategy.
+- **Compare with the backtest.** Pass `--backtest` with the output of
+  `intraday.py run --json > bt-vwap.json`. A paper result well below the backtest for the same
+  strategy version points to execution or rule-following, so fix that before changing parameters.
+- **Change one thing at a time.** A parameter change creates a new strategy version, so its results
+  are reported separately.
+
+After readiness passes, the live pilot still needs your explicit decision. Use `--mode live` and
+place every order yourself. Do not scale up after a short winning streak.
 
 ## Not covered yet
 
-Paper-trading workflow and journal fields for skipped setups are the next stage.
+- Importing fills from Kite's trade book. It could be read-only, and would only be added if you ask.
+- Screenshots: add a chart path or link with `--chart`.
+- Yearly income tax on intraday income, which `indian-tax-for-traders` covers.
 NSE's 2027 holiday list is added once the official circular is published.

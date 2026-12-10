@@ -50,6 +50,20 @@ Opt-in personal rules for a small intraday account. Defaults are unchanged.
   - An optional read-only Kite refresh fetches today's bars and quotes.
 - `broker-integration` `kite_data.py`: a read-only `quote` command that reads the bid-ask spread
   from market depth.
+- `intraday-scanner` `paper.py`, a paper-trading journal.
+  - `scan.py --log` records every valid setup, READY or HELD, with its features, plan, data
+    timestamp and strategy version. It also counts the session.
+  - `take` runs the `trading-discipline` gate first. Its charges include an exit-slippage allowance,
+    and an override is logged as a rule break.
+  - `skip` (or `--missed`) needs a reason.
+  - `close` records each charge, P&L, R and slippage against the plan, and adds rule-break tags
+    automatically.
+  - `status` shows breaker room and gives the 15:15 open-trade warning.
+  - `report` gives the dashboard, the skipped-setup replay on real bars, the paper-against-backtest
+    comparison and the pilot readiness gates.
+  - The journal folder is refused inside the repository, and `.intraday-desk/` is ignored by git.
+- `backtest-lab` `intraday.py`: reports carry a `strategy_version` (name plus a parameter
+  fingerprint). The engine's `snapshot` sizes a plan even when a filter holds the setup back.
 
 ## 1.3.0 — 2026-11-13
 

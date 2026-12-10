@@ -37,7 +37,9 @@ from __future__ import annotations
 import argparse
 import bisect
 import csv
+import hashlib
 import importlib.util
+import json
 import itertools
 import math
 import random
@@ -517,6 +519,12 @@ class VwapRetest(Strategy):
 
 
 STRATEGIES = {s.name: s for s in (VwapRetest, OpeningRangeBreakout, RandomEntry)}
+
+
+def strategy_version(strategy: Strategy) -> str:
+    """Name plus a short fingerprint of the parameters: results of different variants never mix."""
+    blob = json.dumps({k: float(v) for k, v in sorted(strategy.p.items())}, sort_keys=True)
+    return f"{strategy.name}@{hashlib.sha1(blob.encode()).hexdigest()[:8]}"
 
 
 def make_strategy(name: str, items=None) -> Strategy:
@@ -1038,7 +1046,7 @@ class Engine:
             return {"state": {"phase": "no-data"}, "signal": None, "plan": None, "window_open": False}
         sig = self.strategy.on_bar(sym, v, self.ctx)
         plan = None
-        if sig and not sig.get("blocked"):
+        if sig:
             ref = sig["level"] if sig.get("kind") == "stop" else v("close")
             plan = self.size(ref, sig["stop"], sig["target"], self.cfg.max_exposure)
         return {"state": self.strategy.state(sym), "signal": sig, "plan": plan, "window_open": self.in_window(v.ts),
@@ -1195,7 +1203,8 @@ def report(res: dict, strategy: Strategy, cfg: Config, split=None, sims: int = 1
     skipped_counts: dict = {}
     for s in res["skipped"]:
         skipped_counts[s["reason"]] = skipped_counts.get(s["reason"], 0) + 1
-    out = {"strategy": strategy.name, "params": strategy.p, "candidate": strategy.candidate,
+    out = {"strategy": strategy.name, "strategy_version": strategy_version(strategy), "params": strategy.p,
+           "candidate": strategy.candidate,
            "config": cfg.describe(), "symbols": res["symbols"], "interval_min": res["interval_min"],
            "from": res["sessions"][0] if res["sessions"] else None,
            "to": res["sessions"][-1] if res["sessions"] else None,
@@ -1379,7 +1388,7 @@ def _f(x, fmt="{:.2f}", none="n/a"):
 
 def print_report(r: dict, trades: list, show: int) -> None:
     m, c = r["metrics"], r["config"]
-    print(f"INTRADAY BACKTEST: {r['strategy']} ({', '.join(f'{k}={v:g}' for k, v in r['params'].items())})")
+    print(f"INTRADAY BACKTEST: {r['strategy_version']} ({', '.join(f'{k}={v:g}' for k, v in r['params'].items())})")
     print(f"{len(r['symbols'])} symbol(s): {', '.join(r['symbols'][:12])}{' ...' if len(r['symbols']) > 12 else ''}"
           f" | {r['interval_min']}-minute bars | {r['from']} to {r['to']} ({m['sessions']} sessions)")
     print(f"Capital ₹{c['capital']:,.0f} | risk ₹{c['risk_amt']:,.0f}/trade incl. costs | exposure cap "

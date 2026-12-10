@@ -17,6 +17,7 @@ Freshness rules (never guess)
 
 Examples
   python3 scan.py --dir ~/.kite/data --watchlist watchlist.csv
+  python3 scan.py --dir ~/.kite/data --watchlist watchlist.csv --refresh --log     # log setups for paper.py
   python3 scan.py --dir ~/.kite/data --watchlist watchlist.csv --refresh          # fetch today's bars + quotes
   python3 scan.py --dir data --watchlist watchlist.csv --now "2026-12-10 10:36" --json
 """
@@ -149,7 +150,8 @@ def features(rows: list, snap: dict, now: datetime) -> dict:
     e9, e20, c9, c20 = v("ema9"), v("ema20"), v("c15_ema9"), v("c15_ema20")
     mkt_move = pct(v("mkt_close"), v("mkt_open"))
     move_open = pct(c, opens[0] if opens else None)
-    return {"as_of": v.closes_at, "price": c, "pct_prev_close": pct(c, v("pdc")), "pct_open": move_open,
+    return {"as_of": v.closes_at, "price": c, "close": c, "ema9": e9, "ema20": e20, "rsi": v("rsi"),
+            "atr": v("atr"), "pct_prev_close": pct(c, v("pdc")), "pct_open": move_open,
             "vs_nifty": None if move_open is None or mkt_move is None else move_open - mkt_move,
             "vwap": v("vwap"), "vwap_pct": pct(c, v("vwap")), "rvol": v("rvol"),
             "ema5": None if e9 is None or e20 is None else e9 > e20,
@@ -216,7 +218,11 @@ def describe(snap: dict, f: dict, cfg, gates: dict) -> tuple[str, str, dict | No
             return "HELD", text + " | held: " + "; ".join(why), order
         return "READY", text, order
     if sig and sig.get("blocked"):
-        return "HELD", f"setup confirmed but {sig['blocked']}: {sig.get('blocked_detail', '')}", None
+        order = {"buy_stop": sig["level"], "stop": sig["stop"], "target": sig["target"],
+                 "qty": plan["qty"] if plan else 0, "rr_after_costs": plan.get("rr") if plan else None,
+                 "risk_inr": plan.get("risk_inr") if plan else None, "valid_for_bar": snap["next_bar"],
+                 "setup": sig["setup"], "info": sig.get("info")}
+        return "HELD", f"setup confirmed but {sig['blocked']}: {sig.get('blocked_detail', '')}", order
     if phase == "broken":
         left = st["retest_bars"] - st["since"]
         return "SETUP", (f"broke {st['kind']} {st['level']:.2f} at {st['break_ts']:%H:%M}; waiting for a retest "
@@ -420,6 +426,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-rr", type=float, default=2.0)
     p.add_argument("--top", type=int, default=5)
     p.add_argument("--all", action="store_true", help="print every scored stock, not just the shortlist")
+    p.add_argument("--log", action="store_true",
+                   help="append READY/HELD setups to the paper journal (paper.py) and count this session")
+    p.add_argument("--journal-dir", help="journal folder for --log (default INTRADAY_JOURNAL_DIR or ~/.intraday-desk)")
     p.add_argument("--json", action="store_true")
     return p
 
@@ -445,6 +454,13 @@ def main(argv=None, client=None) -> int:
         res = scan(a.dir, watch, now, cfg, params, a.market_csv, a.sector_dir, a.min_traded_cr, a.min_price,
                    a.max_spread_pct, load_exclusions(a.exclude), spreads, not a.no_market, not a.no_sector, a.top)
         res["notes"] = rnotes + res["notes"]
+        if a.log:
+            paper = _sibling("intraday-scanner", "paper")
+            logged = paper.log_scan(res, paper.journal_dir(a.journal_dir), "kite-refresh" if a.refresh else "csv",
+                                    ib.make_strategy("vwap-retest", params))
+            res["logged_setups"] = logged["added"]
+            res["notes"].append(f"Logged {len(logged['added'])} new setup(s) to {logged['setups_file']}"
+                                + (f": {', '.join(logged['added'])}" if logged["added"] else "") + ".")
         if a.json:
             out = dict(res)
             for c in out["candidates"]:
@@ -453,7 +469,7 @@ def main(argv=None, client=None) -> int:
         else:
             print_scan(res, a.all)
         return 0
-    except (ScanError, ib.IntradayError, ValueError, OSError) as e:
+    except (ScanError, ib.IntradayError, ValueError, OSError) as e:          # PaperError is a ValueError
         print(f"error: {e}", file=sys.stderr)
         return 2
     except Exception as e:                                    # Kite errors and the like: say so plainly

@@ -6,12 +6,13 @@ description: |
   feature shown, the data time stamped and stale or forming bars left out. Shows each stock's
   VWAP breakout-retest setup state from the same code as the intraday backtest: watching a level,
   broken out, retested, or READY with buy-stop, stop, target, quantity and R:R after costs. NIFTY
-  and sector direction are checked or marked "not checked". scan.py, stdlib only; optional
-  read-only Kite refresh. Never places orders.
+  and sector direction are checked or marked "not checked". paper.py journals every valid setup
+  (taken, skipped or missed), paper and live trades with each charge and rule breaks, and reports
+  pilot readiness. Stdlib only; optional read-only Kite refresh. Never places orders.
 
   Use when the user asks: "scan my intraday watchlist", "which stocks have a setup now", "any VWAP
-  retest setups", "top 5 intraday candidates", "is INFY near a breakout", "what's moving on volume
-  this morning", or during the 09:30-14:45 pilot windows.
+  retest setups", "top 5 intraday candidates", "is INFY near a breakout", "log this paper trade",
+  "am I ready for the live pilot" or "how did my skipped setups do".
 ---
 
 # Intraday Scanner (NSE, 5-minute)
@@ -62,6 +63,57 @@ or NIFTY/sector not checked).
 
 The setup itself is a hypothesis until `backtest-lab` shows it beats the random baseline after costs
 out of sample, and paper trading agrees.
+
+## Paper-trading journal (`scripts/paper.py`)
+
+The journal records every valid setup, including the ones you skip, not just the winners. It
+records what you did after you did it, in paper or live mode, and never places an order.
+
+```bash
+python3 scripts/scan.py --dir ~/.kite/data --watchlist watchlist.csv --refresh --log   # log READY/HELD setups
+python3 scripts/paper.py setups --date 2026-12-10
+python3 scripts/paper.py take 20261210-INFY-orh-1035 --fill 1523.60 --time 10:41      # gate first
+python3 scripts/paper.py skip 20261210-TCS-pdh-1110 --reason "results tomorrow"       # or --missed
+python3 scripts/paper.py close T20261210-01 --exit 1541.20 --time 12:05 --reason target
+python3 scripts/paper.py status                                                        # breaker room, 15:15 check
+python3 scripts/paper.py report --bars-dir ~/.kite/data --backtest bt-vwap.json        # dashboard + readiness
+```
+
+- **Files.** `setups.csv`, `journal.csv` and `sessions.csv` live in `INTRADAY_JOURNAL_DIR`
+  (default `~/.intraday-desk`). A folder inside the repository is refused, so trading records are
+  never committed.
+- **Compatible with your other tools.** `journal.csv` uses the journal columns, so
+  `trading-discipline` `review` and `breaker` read it unchanged.
+- **What a setup row records.** Data source and timestamp, strategy version (name plus a parameter
+  fingerprint), scanner rank and score, VWAP, EMA 9 and 20, RVOL, ATR and RSI. Also the level, the
+  breakout, retest and confirmation times, the planned entry, stop, target, quantity and ₹ risk, the
+  R:R after costs, READY or HELD with the reason, and your decision.
+- **`take`.** It runs the `trading-discipline` gate with the pilot rules and the journal: loss
+  limits, trades today, open positions, entry window and R:R after costs. The charges it gives the
+  gate include a 5 bps exit-slippage allowance, so a tight stop is judged the same way as in the
+  backtest and the scanner. A BLOCK is refused unless you pass `--override "reason"`, which is
+  logged as a rule break.
+- **Automatic rule-break tags.**
+  - At entry: `gate-override`, `held-setup` (a HELD setup taken anyway), `chased` (fill more than
+    0.1% above the buy-stop), `oversize`, `window` and `late-entry` (after the bar the buy-stop was
+    valid for).
+  - At exit: `late-stop-exit` (more than 0.1% under the stop on a `stop` exit; record a real gap
+    with `--reason stop-gap`) and `not-flat` (after 15:15 or overnight).
+  - Add your own with `--mistake`. Rule adherence is the share of trades with no tags at all.
+- **`close`.** It records each charge from `trading-costs` (brokerage, STT, exchange, SEBI, IPFT,
+  stamp duty, GST), gross and net P&L, slippage against the plan, and R on the planned risk.
+- **`report`.**
+  - Win rate, average win and loss, expectancy after costs, profit factor, ₹ drawdown and
+    cumulative R.
+  - Breakdowns by entry time, symbol, sector, setup, strategy version, and paper against live.
+  - Rule breaks, and the skip reasons with how often each was used.
+  - `--bars-dir` replays each skipped or missed setup on its own bars with the backtest's fill
+    rules, to show whether skipping helped.
+  - `--backtest` (from `intraday.py run --json`) compares paper and backtest expectancy for the
+    same strategy version.
+  - **Pilot readiness gates:** 20+ sessions, 30+ setups, 50+ paper trades, positive expectancy,
+    profit factor above 1.3, drawdown within ₹1,500, rule adherence of at least 90%. Passing them
+    is a reason to decide, not proof of future profit.
 
 ## Output
 
