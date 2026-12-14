@@ -190,6 +190,128 @@ class TestGate(unittest.TestCase):
         self.assertIn("circuit-breaker", res["blocks"])
 
 
+class TestPersonalRules(unittest.TestCase):
+    """Opt-in gate rules for an intraday pilot: ₹25,000 capital, ₹100 risk, 1:2 after costs."""
+    PILOT = dict(entry=500, stop=495, target=512, qty=18, capital=25000, charges=10, segment="intraday",
+                 plan_written=True, now=dt.time(11, 0), as_of=D(2026, 12, 10), risk_pct_limit=0.4)
+
+    def gate(self, **over):
+        kw = dict(self.PILOT)
+        kw.update(over)
+        return dc.gate(**kw)
+
+    def item(self, res, check):
+        return next(i for i in res["items"] if i["check"] == check)
+
+    def test_defaults_unchanged(self):
+        r = self.gate()                                  # no personal rules: standard checklist only
+        self.assertEqual(r["verdict"], "PASS")
+        checks = {i["check"] for i in r["items"]}
+        self.assertFalse(checks & {"risk-amount", "trades-today", "open-positions", "entry-window"})
+        self.assertIn("15:00 cut-off", self.item(r, "intraday-cutoff")["detail"])
+
+    def test_min_rr_gross(self):
+        self.assertEqual(self.gate(target=510, min_rr=2)["verdict"], "PASS")       # exactly 2:1
+        r = self.gate(target=509, min_rr=2)
+        self.assertIn("target", r["blocks"])
+        self.assertIn("below your 2:1 minimum", self.item(r, "target")["detail"])
+
+    def test_rr_after_costs(self):
+        # Reward ₹200 gross vs risk ₹100 gross; ₹27 charges -> (200-27)/(100+27) = 1.36
+        r = self.gate(stop=498, target=504, qty=50, charges=27, min_rr=2, rr_after_costs=True,
+                      risk_pct_limit=1)
+        self.assertIn("target", r["blocks"])
+        self.assertIn("1.36:1 after ₹27 charges", self.item(r, "target")["detail"])
+        # (12*18 - 10) / (5*18 + 10) = 206 / 100 = 2.06
+        self.assertEqual(self.item(self.gate(min_rr=2, rr_after_costs=True), "target")["status"], "PASS")
+
+    def test_rr_after_costs_needs_charges(self):
+        r = self.gate(charges=None, min_rr=2, rr_after_costs=True)
+        self.assertEqual(self.item(r, "target")["status"], "WARN")
+        self.assertIn("before costs", self.item(r, "target")["detail"])
+
+    def test_rr_after_costs_with_zero_charges(self):
+        r = self.gate(charges=0, min_rr=2, rr_after_costs=True)      # a zero-cost broker: 12/5 = 2.4
+        self.assertEqual(self.item(r, "target")["status"], "PASS")
+        self.assertIn("2.40:1 after ₹0 charges", self.item(r, "target")["detail"])
+
+    def test_risk_amount_cap(self):
+        self.assertEqual(self.item(self.gate(risk_amt_limit=100), "risk-amount")["status"], "PASS")  # ₹100
+        r = self.gate(qty=19, risk_amt_limit=100, risk_pct_limit=1)                                 # ₹105
+        self.assertEqual(r["blocks"], ["risk-amount"])
+        self.assertIn("Cut qty to 18", self.item(r, "risk-amount")["detail"])
+        self.assertIn("risk-amount", self.gate(qty=None, risk_amt_limit=100)["blocks"])
+
+    def test_entry_window_boundaries(self):
+        win = dict(no_entries_before=dt.time(9, 30), no_entries_after=dt.time(14, 45))
+        self.assertIn("intraday-cutoff", self.gate(now=dt.time(9, 29), **win)["blocks"])
+        self.assertEqual(self.gate(now=dt.time(9, 30), **win)["verdict"], "PASS")
+        self.assertEqual(self.gate(now=dt.time(14, 44), **win)["verdict"], "PASS")
+        late = self.gate(now=dt.time(14, 45), **win)
+        self.assertIn("intraday-cutoff", late["blocks"])
+        self.assertIn("your rule", self.item(late, "intraday-cutoff")["detail"])
+
+    def test_entry_window_other_segment_and_unknown_time(self):
+        r = self.gate(segment="equity", now=dt.time(15, 10), no_entries_after=dt.time(14, 45))
+        self.assertIn("entry-window", r["blocks"])
+        self.assertIn("intraday-cutoff", self.gate(now=None, no_entries_after=dt.time(14, 45))["warnings"])
+        with self.assertRaises(ValueError):
+            self.gate(no_entries_before=dt.time(14, 0), no_entries_after=dt.time(10, 0))
+
+    def test_delivery_start_only_window_has_no_mis_cutoff(self):
+        r = self.gate(segment="equity", now=dt.time(15, 5), no_entries_before=dt.time(9, 30))
+        item = self.item(r, "entry-window")
+        self.assertEqual(item["status"], "PASS")
+        self.assertNotIn("square-off", item["detail"])
+        self.assertNotIn("cut-off", item["detail"])
+        self.assertIn("entry-window", self.gate(segment="equity", now=dt.time(9, 20),
+                                                no_entries_before=dt.time(9, 30))["blocks"])
+        r = self.gate(now=dt.time(15, 5), no_entries_before=dt.time(9, 30))       # intraday keeps 15:00
+        self.assertIn("square-off", self.item(r, "intraday-cutoff")["detail"])
+
+    def test_trades_today_and_open_positions(self):
+        t = journal("discipline_pilot.csv")
+        day = D(2026, 12, 9)                              # INFY closed + TCS open entered that day
+        self.assertIn("trades-today", self.gate(as_of=day, journal_trades=t, max_trades_per_day=2)["blocks"])
+        self.assertEqual(self.item(self.gate(as_of=day, journal_trades=t, max_trades_per_day=3),
+                                   "trades-today")["status"], "PASS")
+        r = self.gate(as_of=D(2026, 12, 10), journal_trades=t, max_trades_per_day=2, max_open_positions=1)
+        self.assertEqual(r["blocks"], ["open-positions"])  # new day: count resets, TCS is still open
+        self.assertIn("TCS", self.item(r, "open-positions")["detail"])
+        self.assertEqual(self.item(self.gate(journal_trades=t, max_open_positions=2), "open-positions")["status"],
+                         "PASS")
+
+    def test_open_positions_respect_as_of(self):
+        t = journal("discipline_pilot.csv")              # TCS opened 2026-12-09 and still open
+        r = self.gate(as_of=D(2026, 12, 8), journal_trades=t, max_open_positions=1)
+        self.assertEqual(self.item(r, "open-positions")["status"], "PASS")
+
+    def test_count_limits_need_journal(self):
+        r = self.gate(max_trades_per_day=2, max_open_positions=1)
+        self.assertEqual(set(r["warnings"]), {"trades-today", "open-positions"})
+
+    def test_bad_limits_rejected(self):
+        for over in ({"min_rr": 0}, {"risk_amt_limit": -1}, {"max_trades_per_day": 0}, {"max_open_positions": 0}):
+            with self.subTest(**over), self.assertRaises(ValueError):
+                self.gate(**over)
+
+    def test_cli_pilot_preset(self):
+        code, out, _ = run(["gate", "--capital", "25000", "--entry", "500", "--stop", "495", "--target", "512",
+                            "--qty", "18", "--charges", "10", "--segment", "intraday", "--plan-written", "yes",
+                            "--time", "11:00", "--as-of", "2026-12-10",
+                            "--journal", str(FIXTURES / "discipline_pilot.csv"), "--risk-pct-limit", "0.4",
+                            "--daily-pct", "0.8", "--weekly-pct", "2.4", "--monthly-pct", "6",
+                            "--min-rr", "2", "--rr-after-costs", "--risk-amt-limit", "100",
+                            "--no-entries-before", "09:30", "--no-entries-after", "14:45",
+                            "--max-trades-per-day", "2", "--max-open-positions", "1", "--json"])
+        self.assertEqual(code, 0)
+        res = json.loads(out)
+        self.assertEqual(res["verdict"], "BLOCK")
+        self.assertIn("open-positions", res["blocks"])   # TCS from the fixture is still open
+        for check in ("risk-amount", "target", "intraday-cutoff", "trades-today"):
+            self.assertEqual(next(i["status"] for i in res["items"] if i["check"] == check), "PASS", check)
+
+
 class TestReview(unittest.TestCase):
     def setUp(self):
         self.rv = dc.review(journal("discipline_journal.csv"), recent=4)

@@ -28,6 +28,9 @@ python3 scripts/risk.py size --capital 800000 --risk-pct 1 --entry 24950 --stop 
     --margin-per-lot 165000 --cost-pct 0.06
 # MTF at 3x
 python3 scripts/risk.py size --capital 300000 --risk-pct 1 --entry 820 --stop 790 --leverage 3
+# Fixed rupee risk instead of a % (small intraday account, no single-stock cap)
+python3 scripts/risk.py size --capital 25000 --risk-amt 100 --entry 500 --stop 495 \
+    --max-alloc-pct 100 --cost-pct 0.11
 # Win rate / payoff / Kelly from your journal (date,symbol,side,entry,exit,stop,qty,charges | or pnl)
 python3 scripts/risk.py journal trades.csv
 ```
@@ -35,6 +38,15 @@ python3 scripts/risk.py journal trades.csv
 `--cost-pct` is the round-trip cost as % of entry. Use about 0.25 for delivery, 0.05 for intraday,
 and 0.06 for index futures, or compute it exactly with `trading-costs`. Get margin per lot from the
 broker's margin calculator or the MCP margin tool, because SPAN changes daily.
+
+**Small intraday orders cost more, in %.** The 0.05 intraday figure holds once brokerage hits its
+₹20-per-order cap. On a ₹25,000 Zerodha order brokerage is 0.03% per leg, so the round trip is about
+0.11% (₹26.70 on ₹25,000). Check your size with `trading-costs` before choosing `--cost-pct`.
+
+`--risk-amt` (₹, costs included) replaces `--risk-pct` when you size to a fixed rupee budget; give one
+or the other. When charges exceed 20% of the per-share risk (`--cost-warn-pct`), the output adds a
+note: a 0.4% stop with 0.11% costs gives 22% of the risk to charges, so a wider stop with fewer
+shares keeps more of the budget for the trade itself.
 
 ## Method 1: fixed fractional (default)
 

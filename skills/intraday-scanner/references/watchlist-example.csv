@@ -1,0 +1,11 @@
+symbol,sector,note
+# EXAMPLE ONLY: large F&O names as a starting point. Verify liquidity, spreads and sector index names yourself
+# (kite_data.py instruments --find "NIFTY IT"). F&O membership is not proof a stock is liquid at every moment.
+INFY,NIFTY IT,example
+TCS,NIFTY IT,example
+HDFCBANK,NIFTY BANK,example
+ICICIBANK,NIFTY BANK,example
+SBIN,NIFTY BANK,example
+AXISBANK,NIFTY BANK,example
+RELIANCE,NIFTY ENERGY,example
+ITC,NIFTY FMCG,example

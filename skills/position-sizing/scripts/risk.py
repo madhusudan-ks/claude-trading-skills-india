@@ -46,8 +46,12 @@ def position_size(capital: float, risk_pct: float, entry: float, stop: float | N
                   atr: float | None = None, atr_mult: float = 2.0, lot_size: int = 1,
                   margin_per_lot: float | None = None, max_alloc_pct: float = 20.0,
                   leverage: float = 1.0, cost_pct: float = 0.25, gap_pct: float | None = None,
-                  side: str = "long", max_margin_pct: float = 50.0) -> dict:
+                  side: str = "long", max_margin_pct: float = 50.0,
+                  risk_amount: float | None = None, cost_warn_pct: float = 20.0) -> dict:
     """Fixed-fractional sizing. Risk/share = |entry-stop| + round-trip costs.
+
+    risk_amount: a fixed rupee budget per trade instead of risk_pct of capital.
+    cost_warn_pct: add a note when round-trip costs exceed this share of the per-share risk.
 
     leverage>1 (MTF / intraday margin): the loss at the stop does not depend on leverage, but
     leverage lets the position outgrow your cash, which magnifies gap and margin-call risk. As a
@@ -67,10 +71,19 @@ def position_size(capital: float, risk_pct: float, entry: float, stop: float | N
     if (side == "long" and stop > entry) or (side == "short" and stop < entry):
         raise ValueError(f"stop is on the wrong side of entry for a {side}")
     cost_per_unit = entry * cost_pct / 100
+    if risk_amount is not None:
+        if risk_amount <= 0:
+            raise ValueError("--risk-amt must be positive")
+        risk_pct = risk_amount / capital * 100
     effective_risk_pct = risk_pct / max(1.0, leverage)
     if leverage > 1:
-        notes.append(f"Leverage {leverage:g}x: risk budget cut from {risk_pct}% to {effective_risk_pct:.2f}%")
+        notes.append(f"Leverage {leverage:g}x: risk budget cut from {risk_pct:g}% to {effective_risk_pct:.2f}%")
     budget = capital * effective_risk_pct / 100
+    cost_share = cost_per_unit / (per_unit_risk + cost_per_unit) * 100
+    if cost_share > cost_warn_pct:
+        notes.append(f"Charges take {cost_share:.0f}% of the risk on each share (stop {per_unit_risk / entry * 100:.2f}% "
+                     f"away, costs {cost_pct:g}% round trip). A wider stop with fewer shares, or skipping, "
+                     "keeps more of the risk budget for the trade itself.")
     units = math.floor(budget / (per_unit_risk + cost_per_unit))
     if lot_size > 1:
         lots = units // lot_size
@@ -262,7 +275,11 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("size")
     s.add_argument("--capital", type=float, required=True)
-    s.add_argument("--risk-pct", type=float, default=1.0)
+    rb = s.add_mutually_exclusive_group()
+    rb.add_argument("--risk-pct", type=float, default=1.0, help="risk per trade, %% of capital (default 1)")
+    rb.add_argument("--risk-amt", type=float, help="risk per trade in ₹, costs included (instead of --risk-pct)")
+    s.add_argument("--cost-warn-pct", type=float, default=20.0,
+                   help="note when costs exceed this %% of the per-share risk")
     s.add_argument("--entry", type=float, required=True)
     s.add_argument("--stop", type=float)
     s.add_argument("--atr", type=float)
@@ -273,7 +290,7 @@ def main(argv=None) -> int:
     s.add_argument("--max-margin-pct", type=float, default=50.0, help="cap F&O margin at this %% of capital")
     s.add_argument("--max-alloc-pct", type=float, default=20.0)
     s.add_argument("--leverage", type=float, default=1.0, help="MTF/intraday leverage multiple")
-    s.add_argument("--cost-pct", type=float, default=0.25, help="round-trip cost %% (delivery≈0.25, intraday≈0.05)")
+    s.add_argument("--cost-pct", type=float, default=0.25, help="round-trip cost %% of position value (delivery≈0.25; intraday≈0.05 on large orders, ≈0.11 on a ₹25k Zerodha order: check with trading-costs/charges.py)")
     s.add_argument("--cap", choices=list(DEFAULT_GAP_PCT), help="market-cap bucket for gap-risk check")
     s.add_argument("--gap-pct", type=float, help="override overnight gap %% for gap-risk check")
     s.add_argument("--json", action="store_true")
@@ -309,7 +326,7 @@ def main(argv=None) -> int:
             gap = a.gap_pct if a.gap_pct is not None else (DEFAULT_GAP_PCT.get(a.cap) if a.cap else None)
             res = position_size(a.capital, a.risk_pct, a.entry, a.stop, a.atr, a.atr_mult, a.lot_size,
                                 a.margin_per_lot, a.max_alloc_pct, a.leverage, a.cost_pct, gap, a.side,
-                                a.max_margin_pct)
+                                a.max_margin_pct, risk_amount=a.risk_amt, cost_warn_pct=a.cost_warn_pct)
             if a.json:
                 print(json.dumps(res, indent=2))
                 return 0

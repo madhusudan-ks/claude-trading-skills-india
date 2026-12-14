@@ -6,7 +6,7 @@
 
 **Claude को एक ऐसा Dalal Street analyst बनाइए जो हिसाब सही लगाए।**
 
-35 skills · 22 tested calculators · NSE/BSE · NIFTY F&O · सटीक STT और charges · भारतीय टैक्स · Groww / Zerodha / Dhan / Upstox
+36 skills · 22 tested calculators · NSE/BSE · NIFTY F&O · सटीक STT और charges · भारतीय टैक्स · Groww / Zerodha / Dhan / Upstox
 
 [English README](README.md)
 
@@ -63,13 +63,13 @@ Broker नहीं जोड़ना? `pip install yfinance` कर लें,
 | "Market खुलने से पहले की रिपोर्ट दो" | GIFT Nifty, FII/DII flows, India VIX, NIFTY के अहम स्तर, ban list, आज के events |
 | "इस IPO में apply करूँ?" | RHP checklist, peers से valuation, subscription का मतलब, allotment की संभावना, lock-in तारीखें |
 
-## 🧩 35 skills एक नज़र में
+## 🧩 36 skills एक नज़र में
 
 | समूह | Skills |
 |---|---|
 | **Analyst** | `india-market-analyst` (पूरा विश्लेषण), `market-pulse` (बाज़ार का हाल) |
 | **Market timing** | `market-regime` (बाज़ार का trend और कितना निवेश करें), `sector-rotation` (कौन-से sector आगे हैं), `market-breadth` (rally कितनी चौड़ी है), `fii-dii-flows` (FII/DII पैसा और positioning), `macro-regime` (crude, रुपया, bond yield), `market-valuation` (बाज़ार कितना महँगा है), `event-calendar` (RBI, Fed, expiry की तारीखें) |
-| **Charts** | `technical-analysis`, `multi-timeframe-analysis`, `rsi-divergence`, `fibonacci-trading`, `breakout-planner` (VCP breakout), `momentum-scanner` (momentum और gap-up stocks), `exhaustion-reversal` (तेज़ी का अंत और profit booking) |
+| **Charts** | `technical-analysis`, `multi-timeframe-analysis`, `rsi-divergence`, `fibonacci-trading`, `breakout-planner` (VCP breakout), `momentum-scanner` (momentum और gap-up stocks), `intraday-scanner` (5-minute intraday setups), `exhaustion-reversal` (तेज़ी का अंत और profit booking) |
 | **Risk** | `position-sizing`, `stop-loss-strategies`, `trailing-stops`, `risk-reward-ratio`, `trading-discipline` (loss limit और checklist), `portfolio-review` (portfolio जाँच), `thesis-tracker` (trade idea का हिसाब) |
 | **Derivatives** | `fno-options-analysis`, `options-strategies`, `pair-trading` (futures से pair trade) |
 | **भारत की ज़रूरी बातें** | `trading-costs` (charges), `indian-tax-for-traders` (टैक्स), `indian-market-structure` (नियम और समय), `broker-integration` |

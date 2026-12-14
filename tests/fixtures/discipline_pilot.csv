@@ -1,0 +1,4 @@
+date,time,symbol,side,entry,exit,stop,qty,charges,segment
+2026-12-08,10:40,HDFCBANK,long,1700,1712,1695,20,18,intraday
+2026-12-09,10:20,INFY,long,1500,1497,1498,40,25,intraday
+2026-12-09,11:05,TCS,long,3200,,3195,15,,intraday

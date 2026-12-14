@@ -340,19 +340,42 @@ def _item(items: list, name: str, status: str, detail: str) -> None:
 
 def gate(entry: float, stop: float | None = None, target: float | None = None, qty: float | None = None,
          capital: float | None = None, risk_pct_limit: float = 1.0, side: str | None = None,
-         segment: str = "equity", charges: float = 0.0, regime: str | None = None,
+         segment: str = "equity", charges: float | None = None, regime: str | None = None,
          minutes_since_last_loss: float | None = None, revenge_minutes: float = 30.0,
          plan_written: bool | None = None, fno_ban: bool | None = None, surveillance: bool | None = None,
          event_in_window: bool | None = None, circuit_locked: bool | None = None,
          expiry_day: bool | None = None, now: dt.time | None = None, as_of: dt.date | None = None,
-         breaker_result: dict | None = None, journal_trades: list[dict] | None = None) -> dict:
-    """Evaluate the pre-trade checklist. Returns verdict PASS / PASS-WITH-WARNINGS / BLOCK."""
+         breaker_result: dict | None = None, journal_trades: list[dict] | None = None,
+         min_rr: float | None = None, rr_after_costs: bool = False, risk_amt_limit: float | None = None,
+         no_entries_before: dt.time | None = None, no_entries_after: dt.time | None = None,
+         max_trades_per_day: int | None = None, max_open_positions: int | None = None) -> dict:
+    """Evaluate the pre-trade checklist. Returns verdict PASS / PASS-WITH-WARNINGS / BLOCK.
+
+    Optional personal rules (all off by default, so the standard checklist is unchanged):
+      min_rr             BLOCK below this reward:risk (replaces the 1 / 1.5 bands)
+      rr_after_costs     measure reward:risk net of the round-trip charges (needs qty and charges)
+      risk_amt_limit     fixed rupee cap on risk per trade, charges included
+      no_entries_before  BLOCK fresh entries before this IST time
+      no_entries_after   BLOCK fresh entries at or after this IST time (intraday default 15:00)
+      max_trades_per_day BLOCK once the journal shows this many trades entered today
+      max_open_positions BLOCK while the journal shows this many open trades
+    """
     if entry is None or entry <= 0:
         raise ValueError("--entry must be a positive price")
     if qty is not None and qty <= 0:
         raise ValueError("--qty must be positive")
     if capital is not None and capital <= 0:
         raise ValueError("--capital must be positive")
+    if min_rr is not None and min_rr <= 0:
+        raise ValueError("--min-rr must be positive")
+    if risk_amt_limit is not None and risk_amt_limit <= 0:
+        raise ValueError("--risk-amt-limit must be positive")
+    if max_trades_per_day is not None and max_trades_per_day < 1:
+        raise ValueError("--max-trades-per-day must be at least 1")
+    if max_open_positions is not None and max_open_positions < 1:
+        raise ValueError("--max-open-positions must be at least 1")
+    if no_entries_before and no_entries_after and no_entries_before >= no_entries_after:
+        raise ValueError("--no-entries-before must be earlier than --no-entries-after")
     items: list = []
     is_fno = segment in FNO_SEGMENTS
     if side is None:
@@ -387,6 +410,21 @@ def gate(entry: float, stop: float | None = None, target: float | None = None, q
         _item(items, "risk-size", "BLOCK", "Rupee risk unknown: give --qty and --capital (size it with "
               "position-sizing first).")
 
+    # 2b. Fixed rupee cap per trade (charges included), independent of capital
+    if risk_amt_limit is not None and unit_risk is not None:
+        if not qty:
+            _item(items, "risk-amount", "BLOCK", f"Rupee risk unknown: give --qty to check the "
+                  f"{inr(risk_amt_limit)} per-trade cap.")
+        else:
+            amt = unit_risk * qty + (charges or 0.0)
+            if amt > risk_amt_limit + EPS:
+                fit = max(0, int((risk_amt_limit - (charges or 0.0)) // unit_risk))
+                _item(items, "risk-amount", "BLOCK", f"Risk {inr(amt)} incl. charges is above your "
+                      f"{inr(risk_amt_limit)} per-trade cap. Cut qty to {fit} (charges fall a little with it).")
+            else:
+                _item(items, "risk-amount", "PASS", f"Risk {inr(amt)} incl. charges, within your "
+                      f"{inr(risk_amt_limit)} per-trade cap.")
+
     # 3. Target / reward-to-risk
     if target is None:
         _item(items, "target", "WARN", "No target or exit plan for the winning case.")
@@ -396,9 +434,22 @@ def gate(entry: float, stop: float | None = None, target: float | None = None, q
             _item(items, "target", "BLOCK", f"Target {target:g} is not beyond entry for a {side}.")
         else:
             rr = reward / unit_risk
-            st = "BLOCK" if rr < 1 else "WARN" if rr < 1.5 else "PASS"
-            _item(items, "target", st, f"Reward:risk {rr:.2f}:1" + (" (below 1:1)" if rr < 1 else
-                                                                   " (thin after costs)" if rr < 1.5 else ""))
+            basis, net_ok = "", True
+            if rr_after_costs:
+                if qty and charges is not None:
+                    rr = (reward * qty - charges) / (unit_risk * qty + charges)
+                    basis = f" after {inr(charges)} charges"
+                else:
+                    net_ok = False
+                    basis = " before costs (give --qty and --charges to net them out)"
+            if min_rr is not None:
+                st = "BLOCK" if rr < min_rr - 1e-9 else ("PASS" if net_ok else "WARN")
+                _item(items, "target", st, f"Reward:risk {rr:.2f}:1{basis}"
+                      + (f" (below your {min_rr:g}:1 minimum)" if st == "BLOCK" else f" (minimum {min_rr:g}:1)"))
+            else:
+                st = "BLOCK" if rr < 1 else "WARN" if rr < 1.5 else ("PASS" if net_ok else "WARN")
+                _item(items, "target", st, f"Reward:risk {rr:.2f}:1{basis}" + (
+                    " (below 1:1)" if rr < 1 else " (thin after costs)" if rr < 1.5 else ""))
 
     # 4. Written plan
     if plan_written is None:
@@ -471,14 +522,48 @@ def gate(entry: float, stop: float | None = None, target: float | None = None, q
                   f"{'NIFTY' if weekday == 1 else 'SENSEX'} weekly expiry). Confirm with --expiry-day.")
     elif segment == "options-sell" and expiry_day:
         _item(items, "expiry-day", "WARN", "Expiry-day option sell: extra 2% ELM on shorts and gamma risk.")
-    if segment == "intraday" and now is not None:
-        if now >= dt.time(15, 0):
-            _item(items, "intraday-cutoff", "BLOCK", f"{now:%H:%M} IST: brokers auto square-off MIS around "
-                  "15:15-15:20. Too little time for the trade to work.")
+    window_rule = no_entries_before is not None or no_entries_after is not None
+    if segment == "intraday" or window_rule:
+        name = "intraday-cutoff" if segment == "intraday" else "entry-window"
+        # The 15:00 default (MIS auto square-off) is an intraday rule only; a delivery or F&O window
+        # has a cut-off only when one is given.
+        cutoff = no_entries_after or (dt.time(15, 0) if segment == "intraday" else None)
+        if now is None:
+            if window_rule:
+                _item(items, name, "WARN", "Order time unknown: give --time to check your entry window.")
+        elif cutoff is not None and now >= cutoff:
+            why = ("brokers auto square-off MIS around 15:15-15:20. Too little time for the trade to work."
+                   if no_entries_after is None else f"no fresh entries from {cutoff:%H:%M} (your rule).")
+            _item(items, name, "BLOCK", f"{now:%H:%M} IST: {why}")
         elif now < dt.time(9, 15):
-            _item(items, "intraday-cutoff", "WARN", f"{now:%H:%M} IST is before the 09:15 open.")
+            _item(items, name, "WARN", f"{now:%H:%M} IST is before the 09:15 open.")
+        elif no_entries_before is not None and now < no_entries_before:
+            _item(items, name, "BLOCK", f"{now:%H:%M} IST is before your {no_entries_before:%H:%M} start: "
+                  "let the opening volatility settle.")
         else:
-            _item(items, "intraday-cutoff", "PASS", f"{now:%H:%M} IST, before the 15:00 cut-off.")
+            start = f"after the {no_entries_before:%H:%M} start" if no_entries_before else ""
+            end = f"before the {cutoff:%H:%M} cut-off" if cutoff else ""
+            _item(items, name, "PASS", f"{now:%H:%M} IST, {' and '.join(x for x in (start, end) if x)}.")
+
+    # 7b. Trade-count and open-position limits from the journal
+    day = as_of or dt.datetime.now(IST).date()
+    for limit, check in ((max_trades_per_day, "trades-today"), (max_open_positions, "open-positions")):
+        if limit is None:
+            continue
+        if journal_trades is None:
+            _item(items, check, "WARN", f"Limit {limit} not checked: give --journal.")
+            continue
+        if check == "trades-today":
+            used = [t for t in journal_trades if t["date"] == day]
+            what = f"{len(used)} trade(s) already entered on {day}"
+        else:
+            used = [t for t in journal_trades if t["status"] == "open" and t["date"] <= day]
+            syms = ", ".join(t["symbol"] for t in used if t["symbol"])
+            what = f"{len(used)} open position(s)" + (f" ({syms})" if syms else "")
+        if len(used) >= limit:
+            _item(items, check, "BLOCK", f"{what}: your limit is {limit}.")
+        else:
+            _item(items, check, "PASS", f"{what}, limit {limit}.")
 
     # 8. Circuit breaker from the journal
     if breaker_result:
@@ -716,7 +801,7 @@ def _gate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--side", choices=["long", "short"])
     p.add_argument("--segment", choices=["equity", "intraday", "futures", "options-buy", "options-sell"],
                    default="equity")
-    p.add_argument("--charges", type=float, default=0.0, help="estimated round-trip charges in ₹")
+    p.add_argument("--charges", type=float, help="estimated round-trip charges in ₹ (0 is a real value)")
     p.add_argument("--regime", help="label from the market-regime skill, e.g. risk-on / risk-off / sideways")
     p.add_argument("--minutes-since-last-loss", type=float)
     p.add_argument("--revenge-minutes", type=float, default=30.0)
@@ -729,6 +814,16 @@ def _gate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--time", type=_time_arg, help="order time HH:MM IST (default: now, unless --as-of)")
     p.add_argument("--as-of", type=_date_arg, help="decision date YYYY-MM-DD (default: today IST)")
     p.add_argument("--journal", help="journal CSV: also apply the circuit breaker")
+    rules = p.add_argument_group("personal rules (all off by default)")
+    rules.add_argument("--min-rr", type=float, help="block below this reward:risk, e.g. 2")
+    rules.add_argument("--rr-after-costs", action="store_true",
+                       help="measure reward:risk after --charges (needs --qty)")
+    rules.add_argument("--risk-amt-limit", type=float, help="max ₹ risk per trade, charges included")
+    rules.add_argument("--no-entries-before", type=_time_arg, help="HH:MM IST, e.g. 09:30")
+    rules.add_argument("--no-entries-after", type=_time_arg,
+                       help="HH:MM IST, e.g. 14:45 (intraday default 15:00)")
+    rules.add_argument("--max-trades-per-day", type=int, help="needs --journal")
+    rules.add_argument("--max-open-positions", type=int, help="needs --journal")
     _breaker_args(p, risk_default=False)
     p.add_argument("--json", action="store_true")
 
@@ -746,7 +841,10 @@ def _run_gate(a) -> dict:
                      a.stop_streak, a.reduce_streak, a.reduce_trades)
     return gate(a.entry, a.stop, a.target, a.qty, a.capital, a.risk_pct_limit, a.side, a.segment, a.charges,
                 a.regime, a.minutes_since_last_loss, a.revenge_minutes, a.plan_written, a.fno_ban, a.asm_gsm,
-                a.event, a.circuit_locked, a.expiry_day, t, as_of, br, trades)
+                a.event, a.circuit_locked, a.expiry_day, t, as_of, br, trades,
+                min_rr=a.min_rr, rr_after_costs=a.rr_after_costs, risk_amt_limit=a.risk_amt_limit,
+                no_entries_before=a.no_entries_before, no_entries_after=a.no_entries_after,
+                max_trades_per_day=a.max_trades_per_day, max_open_positions=a.max_open_positions)
 
 
 def _print_gate(res: dict, symbol: str = "") -> None:

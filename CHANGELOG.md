@@ -1,5 +1,87 @@
 # Changelog
 
+## Unreleased (nse-intraday branch)
+
+Opt-in personal rules for a small intraday account. Defaults are unchanged.
+
+- `trading-discipline` gate: `--min-rr`, `--rr-after-costs`, `--risk-amt-limit`,
+  `--no-entries-before`, `--no-entries-after`, `--max-trades-per-day` and `--max-open-positions`.
+  The last two count journal rows, so they need `--journal`.
+- `position-sizing` size: `--risk-amt` sizes to a fixed rupee risk instead of `--risk-pct`, and a note
+  flags charges above `--cost-warn-pct` (20%) of the per-share risk. The `--cost-pct` help now says
+  that small intraday orders cost about 0.11% round trip, not 0.05%.
+- `docs/intraday-pilot.md`: a ₹25,000 NSE intraday pilot preset with the commands for each rule.
+- `technical-analysis`: intraday indicators in `ta.py`: session VWAP, time-of-day relative volume
+  (cumulative and per bar, earlier sessions only), previous-day high/low/close, 5- to 15-minute
+  resampling with a partial-bar flag, and an `intraday` command with a data-quality and freshness
+  check (missing, end-stamped, forming and stale bars). The command leaves out a forming last bar.
+  Tests prove no look-ahead by truncation and by mutating future bars.
+- `broker-integration`: `kite_data.py`, a read-only Kite Connect data adapter (login, instruments,
+  chunked and throttled historical candles, a history-depth check). Secrets come only from
+  environment variables; the token file and data folder are refused inside the repository; there
+  are no order endpoints, and a test enforces that. Setup in `docs/kite-setup.md`.
+- `backtest-lab`: `intraday.py`, a long-only intraday backtest on 5-minute bars across a watchlist.
+  - Fills at the next open or through a buy-stop level; stop first when one bar touches both; no
+    fill on zero-volume bars; flat at the 15:15 bar's open; exact Zerodha intraday charges plus
+    slippage.
+  - The pilot rules apply across all symbols: ₹ risk with costs, the minimum reward:risk after
+    costs, trades per day, open positions, and day, week and month loss limits.
+  - The report gives research gates, results by entry time, symbol and month, in-sample /
+    validation / out-of-sample periods, a Monte Carlo and the skipped signals. The trades CSV uses
+    the journal's columns.
+  - Strategies see a guarded view that refuses later bars. Tests check that scrambling later bars
+    leaves earlier trades unchanged.
+  - `orb` and `random` are reference strategies only. `backtest.py` is unchanged.
+- `backtest-lab` `intraday.py`: the `vwap-retest` hypothesis.
+  - The levels are previous-day high, opening-range high and intraday swing high.
+  - A breakout needs a close above the level, above VWAP, with 9 EMA over 20 EMA and RVOL. Then
+    come a retest and a green confirmation candle, and a buy-stop with a structural stop.
+  - Filters cover the 15-minute context and NIFTY and sector direction, aligned so that only
+    completed bars count. Filtered setups are logged with their reason.
+  - New `sweep` command: it scores on in-sample data only, checks validation once and keeps
+    out-of-sample data hidden until `--reveal-oos`.
+  - `--baseline N` adds a beats-random gate. `--watchlist`, `--market-csv` and `--sector-dir` are
+    new.
+- New skill `intraday-scanner` (`scan.py`).
+  - A ranked shortlist with every feature shown and timestamped data.
+  - Stale or forming data is excluded, and NIFTY or sector "not checked" holds a setup back.
+  - The setup state comes from the backtest's own rules. A READY plan shows the buy-stop, stop,
+    target, quantity and R:R after costs.
+  - An optional read-only Kite refresh fetches today's bars and quotes.
+- `broker-integration` `kite_data.py`: a read-only `quote` command that reads the bid-ask spread
+  from market depth.
+- `intraday-scanner` `paper.py`, a paper-trading journal.
+  - `scan.py --log` records every valid setup, READY or HELD, with its features, plan, data
+    timestamp and strategy version. It also counts the session.
+  - `take` runs the `trading-discipline` gate first. Its charges include an exit-slippage allowance,
+    and an override is logged as a rule break.
+  - `skip` (or `--missed`) needs a reason.
+  - `close` records each charge, P&L, R and slippage against the plan, and adds rule-break tags
+    automatically.
+  - `status` shows breaker room and gives the 15:15 open-trade warning.
+  - `report` gives the dashboard, the skipped-setup replay on real bars, the paper-against-backtest
+    comparison and the pilot readiness gates.
+  - The journal folder is refused inside the repository, and `.intraday-desk/` is ignored by git.
+- `backtest-lab` `intraday.py`: reports carry a `strategy_version` (name plus a parameter
+  fingerprint). The engine's `snapshot` sizes a plan even when a filter holds the setup back.
+- Fixes from the branch review:
+  - **Gate.**
+    - The 15:00 MIS cut-off now applies only to intraday. A delivery or F&O window with only
+      `--no-entries-before` no longer blocks from 15:00.
+    - `--charges 0` is a real value. Not passing `--charges` now means "unknown".
+    - `--max-open-positions` with a past `--as-of` ignores trades opened later.
+  - **`kite_data.py`.**
+    - A 403 `PermissionException` now says the app lacks access, not "token expired".
+    - "Today" is the IST date.
+  - **`ta.py`.** The data check counts bars per session correctly for 10- and 60-minute data.
+  - **Scanner.**
+    - The snapshot simulates fills, so a stock whose buy-stop would already have filled is DONE,
+      never a second READY.
+    - A quote older than 2 minutes holds the setup back. It no longer skips the spread filter.
+  - **`intraday.py`.**
+    - Whole-number strategy parameters reject values such as 4.5 instead of truncating them.
+    - A CSV named with a space and passed with `--csv` is loaded.
+
 ## 1.3.0 — 2026-11-13
 
 Six new skills, each with a standard-library calculator and tests (35 skills, 560 tests).

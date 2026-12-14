@@ -103,6 +103,35 @@ not five independent confirmations. Weight structure and volume above the count.
 - **Closing price is a 30-minute VWAP** (15:00–15:30) on NSE, so "closing basis" stops use that
   number, not the last tick.
 
+## 6b. Intraday bars (5m / 15m)
+
+```bash
+python3 scripts/ta.py intraday --csv infy-5m.csv                 # data check + last 10 bars
+python3 scripts/ta.py intraday --candles kite.json --resample 15 # 15-minute context from 5-minute bars
+python3 scripts/ta.py intraday --symbol INFY                     # yfinance 5m, about 60 days only
+python3 scripts/ta.py intraday --csv infy-5m.csv --now "2026-12-09 10:27" --json
+```
+
+| Column | Meaning |
+|---|---|
+| vwap | Session VWAP from 09:15: cumulative (H+L+C)/3 × volume over volume. Restarts each day |
+| rvol | Volume from the open to this bar vs the average to the same clock time over the last 20 sessions (`--rvol-days`; shows after `--rvol-min-days` 10). 1.0 = normal |
+| bar_rvol | This bar's volume vs the same bar's average. Spots single-bar spikes |
+| ema9 / ema20 / rsi / atr | Run continuously across sessions, like broker charts, so ATR includes overnight gaps |
+| pdh / pdl | Previous session's high and low (the close is the last bar, not NSE's VWAP close) |
+
+**No look-ahead.** Bars are read as stamped by their **start** time (Kite, Yahoo and TradingView
+do this), so the 10:00 five-minute bar is known only at 10:05. Every value at a bar uses that bar
+and earlier ones only. RVOL averages earlier sessions only and leaves out sessions under half
+length (half days, special sessions, data gaps). A bar still forming at `--now` is left out of the
+calculation. A resampled bar with missing inputs is marked `*` (partial): never treat it as closed.
+
+**Data check first.** The command reports the bar interval and flags missing bars, bars outside
+09:15–15:30, end-stamped bars, off-grid times, zero volume, impossible OHLC, a forming last bar,
+and stale data while the market is open. Resolve any issue before reading the indicators.
+
+These are indicators only: they do not generate buy or sell signals.
+
 ## 7. Scenarios
 
 Always give 2–3 scenarios whose probabilities sum to ~100%. Tilt toward the scenario with better
